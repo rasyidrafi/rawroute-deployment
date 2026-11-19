@@ -425,8 +425,8 @@ class DeploymentTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def run_transaction(self, *, transaction=TRANSACTION):
-        return deploy.execute_transaction(self.docker, IMAGE, transaction)
+    def run_transaction(self, *, transaction=TRANSACTION, local=False):
+        return deploy.execute_transaction(self.docker, IMAGE, transaction, local=local)
 
     def assert_old_healthy_and_restored(self):
         self.assertEqual(self.docker.active, "old-id")
@@ -663,6 +663,22 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(active["imageId"], TARGET_ID)
         self.assertEqual(active["migration"], "codex-credentials")
         self.assertTrue(list(self.backups.glob("*/volume.tar")))
+
+    def test_local_image_deploys_without_registry_pull(self):
+        self.assertEqual(self.run_transaction(local=True), 0)
+        self.assertNotIn("pull", self.docker.events)
+        self.assertEqual(self.docker.active, "candidate-id")
+        active = json.loads(deploy.ACTIVE.read_text())
+        self.assertEqual(active["imageId"], TARGET_ID)
+        self.assertFalse(deploy.PENDING.exists())
+
+    def test_missing_local_image_fails_before_downtime(self):
+        del self.docker.images[IMAGE]
+        with self.assertRaisesRegex(deploy.DeploymentError, "local image is missing"):
+            self.run_transaction(local=True)
+        self.assertNotIn("pull", self.docker.events)
+        self.assertNotIn("stop-old", self.docker.events)
+        self.assert_old_healthy_and_restored()
 
     def test_preview_failure_restarts_old_without_unneeded_snapshot_restore(self):
         self.docker.fail = "preview"

@@ -1349,7 +1349,7 @@ def find_ingress(docker, image):
 
 
 def preflight(docker, image, *, transaction, backup_dir, candidate_stage_compose,
-              candidate_compose, rollback_stage_compose):
+              candidate_compose, rollback_stage_compose, local=False):
     if not immutable(image):
         raise DeploymentError("Use an immutable :sha-<commit> tag or @sha256:<digest> image.")
     env_path = ROOT / ".env"
@@ -1364,7 +1364,13 @@ def preflight(docker, image, *, transaction, backup_dir, candidate_stage_compose
         raise DeploymentError("An interrupted deployment exists. Recover it before deploying again.")
     if maintenance_present():
         raise DeploymentError("A maintenance gate exists without a matching recovery journal.")
-    docker.run(["docker", "pull", image], timeout=3600)
+    if local:
+        try:
+            docker.image_id(image)
+        except DeploymentError:
+            raise DeploymentError("The local image is missing; build it before deploying.") from None
+    else:
+        docker.run(["docker", "pull", image], timeout=3600)
     target_image_id = docker.image_id(image)
     target_ref = image_reference(target_image_id, "rawroute")
     docker.tag(image, target_ref)
@@ -1456,7 +1462,7 @@ def preflight(docker, image, *, transaction, backup_dir, candidate_stage_compose
     }, ingress
 
 
-def execute_transaction(docker, image, transaction):
+def execute_transaction(docker, image, transaction, *, local=False):
     safe_directory(STATE, 0o700, create=True)
     safe_directory(CONTROL, 0o755, create=True)
     safe_directory(STATE / "transactions", 0o700, create=True)
@@ -1488,7 +1494,7 @@ def execute_transaction(docker, image, transaction):
         record, ingress = preflight(
             docker, image, transaction=transaction, backup_dir=migration_backup_dir,
             candidate_stage_compose=candidate_stage_compose, candidate_compose=candidate_compose,
-            rollback_stage_compose=rollback_stage_compose,
+            rollback_stage_compose=rollback_stage_compose, local=local,
         )
         last_completed_operation = operation
         record.update({"backup": str(backup)})
@@ -1694,6 +1700,7 @@ def main(argv=None):
     parser.add_argument("image", nargs="?", help="Published image with a :sha-<commit> tag or @sha256:<digest>")
     parser.add_argument("--apply", action="store_true", help="Run the stopped-writer Codex migration transaction")
     parser.add_argument("--recover", action="store_true", help="Recover the pending deployment; requires --apply")
+    parser.add_argument("--local-image", action="store_true", help="Deploy a locally built immutable image without a registry pull")
     args = parser.parse_args(argv)
     if args.recover and args.image:
         parser.error("--recover does not accept an image")
@@ -1704,7 +1711,8 @@ def main(argv=None):
         return 0
     if not args.apply:
         print("PREVIEW ONLY: no commands executed and no files created.")
-        print(f"Pre-pull and pin {args.image}; gate Caddy; stop the only /data writer; verify a private full-volume backup; preview/apply/re-preview the Codex importer; health-check the candidate with Storage unpublished; then commit, publish loopback Storage, and reopen ingress.")
+        source = "Verify and pin the local" if args.local_image else "Pre-pull and pin"
+        print(f"{source} {args.image}; gate Caddy; stop the only /data writer; verify a private full-volume backup; preview/apply/re-preview the Codex importer; health-check the candidate with Storage unpublished; then commit, publish loopback Storage, and reopen ingress.")
         print("Before the durable commit, failures restore the matching old image/config and, if data may have changed, the verified full-volume backup. A committed candidate is never rolled back to stale data.")
         return 0
 
@@ -1725,7 +1733,7 @@ def main(argv=None):
             recover(docker)
         else:
             transaction = uuid.uuid4().hex
-            execute_transaction(docker, args.image, transaction)
+            execute_transaction(docker, args.image, transaction, local=args.local_image)
     finally:
         os.close(descriptor)
     print("Application health and ingress verified; maintenance disabled.")

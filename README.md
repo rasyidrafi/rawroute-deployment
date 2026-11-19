@@ -5,9 +5,10 @@ This is a standalone deployment repository. Nothing deploys on clone or test.
 
 ## Local source and parallel deployment
 
-`python3 build.py` builds clean committed source from `../rawroute` for isolated
-development only. Production deployment requires a published immutable image;
-`deploy.py` does not deploy local builds.
+`python3 build.py` builds clean committed source from `../rawroute` and prints the
+local deployment command. Production deployment accepts a published immutable
+image, or a locally built immutable image via `deploy.py --local-image` (no
+registry pull). Review schema compatibility before applying either.
 
 To coexist with another deployment, set `RAWROUTE_SITE=:80`,
 `RAWROUTE_HTTP_PORT=8081`, `RAWROUTE_HTTPS_PORT=8443`, and

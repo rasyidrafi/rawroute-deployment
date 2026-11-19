@@ -16,7 +16,7 @@ def main():
     subprocess.run(["docker", "build", "--build-arg", f"DEPLOYMENT_VERSION={revision}",
                     "-t", image, str(source)], check=True)
     print(f"Built {image}")
-    print("This local image is for isolated development; deploy.py accepts published immutable tags or digests only.")
+    print(f"Deploy after reviewing schema compatibility: python3 deploy.py --local-image {image} --apply")
 
 
 if __name__ == "__main__":
