@@ -361,6 +361,14 @@ class FakeDocker:
         self.volume_data["database"] = "codex credentials migrated"
         return {"applied": True, "accounts": 2, "resetRecords": 1}
 
+    def usage_protocol_migration(self, image, volume, backup_root, transaction, helper, *, apply):
+        if self.fail == "usage-migration":
+            if apply:
+                self.volume_data["database"] = "partially migrated"
+                raise deploy.DeploymentError("Usage migration failed.")
+            return {"required": True, "count": 1, "applied": False}
+        return {"required": False, "count": 0, "applied": False}
+
     def stop_helpers(self, transaction):
         self.events.append("stop-helpers")
 
@@ -696,6 +704,13 @@ class DeploymentTests(unittest.TestCase):
         self.assert_old_healthy_and_restored()
         rollback_up = [event for event in self.docker.events if event == "start-old-final"]
         self.assertEqual(len(rollback_up), 1)
+
+    def test_usage_migration_failure_restores_volume_and_old_service(self):
+        self.docker.fail = "usage-migration"
+        with self.assertRaisesRegex(deploy.DeploymentError, "Usage migration failed"):
+            self.run_transaction()
+        self.assertIn("restore", self.docker.events)
+        self.assert_old_healthy_and_restored()
 
     def test_safe_failure_diagnostic_preserves_snapshot_cause_after_rollback(self):
         self.docker.fail = "invalid-snapshot"

@@ -380,12 +380,28 @@ class Docker:
         except (ValueError, json.JSONDecodeError):
             raise DeploymentError("The Codex importer returned an invalid result.") from None
 
+    def usage_protocol_migration(self, image, volume, backup_root, transaction, helper, *, apply):
+        command = ["docker", "run", "--rm", "--name", helper, "--label", f"{HELPER_LABEL}={transaction}",
+                   "--network", "none", "--user", "0:0", "--mount", f"type=volume,src={volume},dst=/data,volume-nocopy",
+                   "--mount", f"type=bind,src={backup_root},dst=/backup", "--entrypoint", "bun", image,
+                   "run", "--no-env-file", "migrations/usage-protocol-converted.js", "--sqlite", "/data/rawroute.sqlite"]
+        if apply:
+            command.extend(["--apply", "--writers-stopped", "--backup", "/backup/usage-protocol.sqlite"])
+        try:
+            result = json.loads(self.run(command, capture=True, timeout=IMPORT_TIMEOUT))
+            if not isinstance(result, dict) or not isinstance(result.get("required"), bool) or type(result.get("count")) is not int:
+                raise ValueError
+            return result
+        except (ValueError, json.JSONDecodeError):
+            raise DeploymentError("The usage migration returned an invalid result.") from None
+
     def helper_preflight(self, image, backup_root):
         command = [
             "docker", "run", "--rm", "--network", "none", "--user", "0:0",
             "--mount", f"type=bind,src={backup_root},dst=/backup",
             "--entrypoint", "/bin/sh", image, "-ec",
             "test -f /app/dist/migrations/codex-credentials.js; "
+            "test -f /app/dist/migrations/usage-protocol-converted.js; "
             "command -v tar >/dev/null; "
             "tar --help | grep -q -- --xattrs; "
             "tar --help | grep -q -- --acls; "
@@ -1568,6 +1584,18 @@ def execute_transaction(docker, image, transaction, *, local=False):
                     or after.get("required") is not False or after.get("accounts") != 0 or after.get("resetRecords") != 0):
                 raise DeploymentError("The Codex migration result did not match its stopped-writer preview.")
             last_completed_operation = operation
+        tx.assert_no_writers()
+        usage_before = docker.usage_protocol_migration(record["target_image_id"], VOLUME, migration_backup_dir, transaction,
+                                                        helper_name(transaction, "usage-preview"), apply=False)
+        if usage_before["required"]:
+            tx.save(phase="migration-intent", data_may_change=True)
+            usage_applied = docker.usage_protocol_migration(record["target_image_id"], VOLUME, migration_backup_dir, transaction,
+                                                             helper_name(transaction, "usage-apply"), apply=True)
+            usage_after = docker.usage_protocol_migration(record["target_image_id"], VOLUME, migration_backup_dir, transaction,
+                                                           helper_name(transaction, "usage-validate"), apply=False)
+            if (usage_applied.get("applied") is not True or usage_applied["count"] != usage_before["count"]
+                    or usage_after["required"] or usage_after["count"] != 0):
+                raise DeploymentError("The usage migration did not match its stopped-writer preview.")
         operation = "boot candidate without Storage"
         tx.save(phase="migration-complete")
 
