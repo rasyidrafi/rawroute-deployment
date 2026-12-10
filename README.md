@@ -5,8 +5,9 @@ This is a standalone deployment repository. Nothing deploys on clone or test.
 
 ## Local source and parallel deployment
 
-`python3 build.py` builds clean committed source from `../rawroute` and prints the
-local deployment command. Production deployment accepts a published immutable
+`python3 build.py` builds clean committed source from the `rawroute` Git submodule
+in this repository and prints the local deployment command. After cloning without
+submodules, fetch the source with `git submodule update --init --recursive`. Production deployment accepts a published immutable
 image, or a locally built immutable image via `deploy.py --local-image` (no
 registry pull). Review schema compatibility before applying either.
 

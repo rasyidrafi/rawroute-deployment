@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Build committed application source from ../rawroute without deploying it."""
+"""Build committed application source from the ./rawroute submodule without deploying it."""
 
 from pathlib import Path
 import subprocess
 
 
 def main():
-    source = Path(__file__).resolve().parent.parent / "rawroute"
+    source = Path(__file__).resolve().parent / "rawroute"
     def git(*args):
         return subprocess.check_output(["git", "-C", str(source), *args], text=True).strip()
     if git("status", "--porcelain", "--untracked-files=all"):
