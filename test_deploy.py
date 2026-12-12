@@ -215,6 +215,9 @@ class FakeDocker:
         return "" if capture else None
 
     def compose(self, image, *args, file=deploy.COMPOSE, capture=False, timeout=1800):
+        if args[:3] == ("--profile", "bridge", "up"):
+            self.events.append("start-bridge")
+            return
         if args[:2] == ("config", "--quiet"):
             self.events.append("config-candidate" if file != deploy.ROLLBACK_COMPOSE else "config-rollback")
             return "" if capture else None
@@ -445,6 +448,22 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(self.docker.volume_data["other"], "preserved")
         self.assertFalse((self.control / "maintenance").exists())
         self.assertFalse(deploy.PENDING.exists())
+
+    def test_bridge_snapshot_and_readonly_mount(self):
+        self.compose_file.write_text((deploy.SOURCE / "compose.yml").read_text())
+        deploy.execute_transaction(self.docker, IMAGE, TRANSACTION, bridge=True)
+        self.assertIn("start-bridge", self.docker.events)
+        deploy.select_rollback_compose()
+        self.assertIn("catalog-socket:/socket:ro", deploy.ROLLBACK_COMPOSE.read_text())
+        self.assertTrue((deploy.ROLLBACK_COMPOSE.parent / "runtime.env").is_file())
+        app = copy.deepcopy(self.docker.containers[self.docker.active])
+        app["Config"]["Env"] = ["RAWROUTE_BRIDGE_SOCKET=/socket/catalog.sock"]
+        app["Mounts"].append({"Destination": "/socket", "Name": deploy.PROJECT + "_catalog-socket",
+                              "Type": "volume", "RW": False})
+        deploy.check_volume_mount(app)
+        app["Mounts"][-1]["RW"] = True
+        with self.assertRaises(deploy.DeploymentError):
+            deploy.check_volume_mount(app)
 
     def test_immutable_image_and_preview_are_read_only(self):
         self.assertTrue(deploy.immutable(IMAGE))

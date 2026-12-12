@@ -31,6 +31,39 @@ to the external HTTPS URL. Include both external origins in
 `RAWROUTE_ALLOWED_ORIGINS` in the private runtime env file. Caddy trusts forwarded
 headers from private-network proxies so external HTTPS sessions remain secure.
 
+## Optional Bynara catalog
+
+After building RawRoute, add `--bridge` to each deployment that should include
+NaraRouter. Preview first, then append `--apply` to run the transaction.
+
+```sh
+git submodule update --init rawroute rawroute-bridge
+python3 build.py
+python3 deploy.py --bridge --local-image "rawroute-local:sha-$(git -C rawroute rev-parse HEAD)"
+```
+
+From a separate worktree, export `RAWROUTE_DEPLOYMENT_ROOT` pointing to the
+existing deployment directory for both deploy and recovery. Its private state,
+backups, Caddy mounts and .env stay in place. Source comes from this checkout.
+
+The sidecar builds before maintenance, has outbound network access and no
+published ports. RawRoute reads its Unix socket through a read-only volume.
+Public pricing needs no cookie. Optionally set BYNARA_API_KEY in the deployment
+.env to restrict the catalog to key access. For development outside Docker,
+run `bun start` in rawroute-bridge and set `RAWROUTE_BRIDGE_URL=http://127.0.0.1:3000`
+on the RawRoute server.
+
+In the provider's Models tab, link NaraRouter (bynara). Existing custom rates
+stay local. Reset a linked model to follow its catalog pricing and show active
+discounts. RawRoute refreshes Bynara about every five minutes and keeps the
+upstream catalog on bridge failures. List rates resume at the exact promo end
+even offline. Deployed bridge snapshots retain private runtime files for rollback.
+
+Omit `--bridge` to disconnect on the next deployment. To stop a previously
+started sidecar after disconnecting, run
+`RAWROUTE_IMAGE=unused docker compose --profile bridge stop bridge` in the
+deployment directory using the updated Compose file. Existing linked rows remain.
+
 ## Setup (when ready)
 
 Point a public DNS hostname at the server and allow inbound TCP 80/443. Copy

@@ -1,6 +1,24 @@
 name: rawroute-production
 
 services:
+  bridge:
+    profiles: [bridge]
+    build: ${RAWROUTE_BRIDGE_CONTEXT:-./rawroute-bridge}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    networks: [catalog]
+    environment:
+      BRIDGE_SOCKET: /socket/catalog.sock
+      BYNARA_API_KEY: ${BYNARA_API_KEY:-}
+    volumes:
+      - catalog-socket:/socket
+    healthcheck:
+      test: ["CMD", "bun", "-e", "fetch('http://localhost/health',{unix:'/socket/catalog.sock'}).then(r=>process.exit(r.ok?0:1))"]
+      interval: 10s
+      timeout: 4s
+      retries: 3
+
   proxy:
     image: caddy:2.10.2-alpine
     restart: unless-stopped
@@ -50,7 +68,11 @@ services:
       start_period: 10s
       retries: 60
 
+networks:
+  catalog:
+
 volumes:
+  catalog-socket:
   app-data:
     external: true
     name: rawroute-production-data

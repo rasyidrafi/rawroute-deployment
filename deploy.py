@@ -22,13 +22,14 @@ from datetime import datetime, timezone
 from urllib.parse import urlsplit
 import uuid
 
-ROOT = Path(__file__).resolve().parent
+SOURCE = Path(__file__).resolve().parent
+ROOT = Path(os.environ.get("RAWROUTE_DEPLOYMENT_ROOT") or SOURCE).resolve()
 STATE = ROOT / ".state"
 CONTROL = STATE / "control"
 PENDING = STATE / "pending.json"
 ACTIVE = STATE / "active.json"
-COMPOSE = ROOT / "compose.yml"
-ROLLBACK_COMPOSE = ROOT / "compose.rollback.yml"
+COMPOSE = SOURCE / "compose.yml"
+ROLLBACK_COMPOSE = SOURCE / "compose.rollback.yml"
 RUNTIME_ENV = STATE / "runtime.env"
 BACKUPS = ROOT / "backups"
 VOLUME = "rawroute-production-data"
@@ -256,7 +257,8 @@ class Docker:
             "-f", str(file), *args,
         ]
         return self.run(command, capture=capture, timeout=timeout,
-                        env={**os.environ, "RAWROUTE_IMAGE": image})
+                        env={**os.environ, "RAWROUTE_IMAGE": image,
+                             "RAWROUTE_BRIDGE_CONTEXT": str(SOURCE / "rawroute-bridge")})
 
     def inspect(self, resource, *, image=False):
         command = ["docker", "image", "inspect", resource] if image else ["docker", "inspect", resource]
@@ -472,6 +474,12 @@ def wait_healthy(docker, identifier, image_id, timeout=240):
 
 def check_volume_mount(container):
     mounts = container.get("Mounts") or []
+    if "RAWROUTE_BRIDGE_SOCKET=/socket/catalog.sock" in (container.get("Config", {}).get("Env") or []):
+        sockets = [mount for mount in mounts if mount.get("Destination") == "/socket"]
+        if (len(sockets) != 1 or sockets[0].get("Type") != "volume"
+                or sockets[0].get("Name") != f"{PROJECT}_catalog-socket" or sockets[0].get("RW") is not False):
+            raise DeploymentError("The bridge socket must use the private read-only catalog volume.")
+        mounts = [mount for mount in mounts if mount not in sockets]
     if len(mounts) != 1:
         raise DeploymentError("The application does not use the single expected production data volume.")
     mount = mounts[0]
@@ -729,7 +737,7 @@ def check_archive_exists(archive):
     return stat.S_ISREG(info.st_mode) and not (stat.S_IMODE(info.st_mode) & 0o077)
 
 
-def make_candidate_compose(transaction_dir, transaction):
+def make_candidate_compose(transaction_dir, transaction, *, bridge=False):
     regular_file(COMPOSE, "candidate Compose")
     regular_file(ROLLBACK_COMPOSE, "previous Compose")
     source = COMPOSE.read_text(encoding="utf-8")
@@ -738,6 +746,12 @@ def make_candidate_compose(transaction_dir, transaction):
     if source.count(old) != 1:
         raise DeploymentError("The candidate Compose file does not have the expected runtime environment boundary.")
     final_source = source.replace(old, new, 1)
+    if bridge:
+        mount = "      - app-data:/data"
+        if source.count(mount) != 1 or source.count("      STORAGE_ENABLED:") != 1:
+            raise DeploymentError("Missing candidate bridge configuration boundary.")
+        final_source = final_source.replace(mount, mount + "\n      - catalog-socket:/socket:ro")
+        final_source = final_source.replace("      STORAGE_ENABLED:", "      RAWROUTE_BRIDGE_SOCKET: /socket/catalog.sock\n      STORAGE_ENABLED:")
     port_mapping = '    ports:\n      - "127.0.0.1:9000:9000"\n'
     if final_source.count(port_mapping) != 1:
         raise DeploymentError("The candidate Compose file does not have the expected loopback Storage port.")
@@ -897,6 +911,8 @@ class Transaction:
             raise DeploymentError("Cannot complete a deployment while maintenance is enabled.")
         save_json(ACTIVE, {
             "status": "complete",
+            "bridge_compose": (self.record.get("previous_bridge_compose") if details.get("recovered")
+                               else self.record.get("bridge_compose")),
             "transaction": self.record["transaction"],
             "image": image,
             "imageId": image_id,
@@ -1255,7 +1271,7 @@ class Transaction:
             raise DeploymentError("Committed candidate recovery failed; snapshot rollback is prohibited. Maintenance remains enabled.") from None
 
 
-def cleanup_transaction_directory(transaction):
+def cleanup_transaction_directory(transaction, *, retain_bridge=False):
     directory = STATE / "transactions" / transaction
     if directory.is_symlink() or not directory.exists():
         return
@@ -1267,8 +1283,11 @@ def cleanup_transaction_directory(transaction):
         for child in directory.iterdir():
             if child.name not in allowed or child.is_symlink() or not child.is_file():
                 return
+            if retain_bridge and child.name in {"compose.final.yml", "runtime.env"}:
+                continue
             child.unlink()
-        directory.rmdir()
+        if not retain_bridge:
+            directory.rmdir()
         sync_directory(directory.parent)
     except OSError:
         # These generated files contain runtime overrides; their directory remains
@@ -1305,7 +1324,10 @@ def cleanup_completed_transaction(record):
         # recovery inputs in case a crash restores the journal entry.
         return True
     try:
-        cleanup_transaction_directory(record["transaction"])
+        if record.get("bridge_compose") and json.loads(ACTIVE.read_text()).get("bridge_compose") == record["bridge_compose"]:
+            cleanup_transaction_directory(record["transaction"], retain_bridge=True)
+        else:
+            cleanup_transaction_directory(record["transaction"])
     except BaseException:
         pass
     return True
@@ -1478,7 +1500,7 @@ def preflight(docker, image, *, transaction, backup_dir, candidate_stage_compose
     }, ingress
 
 
-def execute_transaction(docker, image, transaction, *, local=False):
+def execute_transaction(docker, image, transaction, *, local=False, bridge=False):
     safe_directory(STATE, 0o700, create=True)
     safe_directory(CONTROL, 0o755, create=True)
     safe_directory(STATE / "transactions", 0o700, create=True)
@@ -1497,7 +1519,7 @@ def execute_transaction(docker, image, transaction, *, local=False):
     try:
         transaction_dir.mkdir(mode=0o700)
         sync_directory(transaction_dir.parent)
-        candidate_stage_compose, candidate_compose, rollback_stage_compose = make_candidate_compose(transaction_dir, transaction)
+        candidate_stage_compose, candidate_compose, rollback_stage_compose = make_candidate_compose(transaction_dir, transaction, bridge=bridge)
         backup_name = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ-") + transaction
         backup_dir = BACKUPS / backup_name
         backup_dir.mkdir(mode=0o700)
@@ -1512,6 +1534,12 @@ def execute_transaction(docker, image, transaction, *, local=False):
             candidate_stage_compose=candidate_stage_compose, candidate_compose=candidate_compose,
             rollback_stage_compose=rollback_stage_compose, local=local,
         )
+        if ROLLBACK_COMPOSE.name == "compose.final.yml":
+            record["previous_bridge_compose"] = str(ROLLBACK_COMPOSE)
+        if bridge:
+            record["bridge_compose"] = str(candidate_compose)
+            docker.compose(record["target_ref"], "--profile", "bridge", "up", "-d", "--build",
+                           "--wait", "--wait-timeout", "60", "bridge")
         last_completed_operation = operation
         record.update({"backup": str(backup)})
         tx = Transaction(docker, record, candidate_stage_compose, candidate_compose,
@@ -1723,13 +1751,35 @@ def prepare_runtime_state():
     safe_directory(BACKUPS, 0o700, create=True)
 
 
+def select_rollback_compose():
+    # A bridge deployment has an extra mount. Reuse its exact private Compose
+    # snapshot and runtime file so rollback also restores the socket boundary.
+    global ROLLBACK_COMPOSE
+    previous = None
+    if check_private_file(PENDING):
+        previous = read_pending().get("previous_bridge_compose")
+    elif check_private_file(ACTIVE):
+        previous = json.loads(ACTIVE.read_text()).get("bridge_compose")
+    if previous:
+        path = Path(previous)
+        if (path.parent.parent != STATE / "transactions" or path.name != "compose.final.yml"
+                or not re.fullmatch(r"[0-9a-f]{32}", path.parent.name) or path.parent.is_symlink()):
+            raise DeploymentError("Invalid bridge rollback configuration.")
+        check_private_file(path, required=True)
+        check_private_file(path.parent / "runtime.env", required=True)
+        ROLLBACK_COMPOSE = path
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", nargs="?", help="Published image with a :sha-<commit> tag or @sha256:<digest>")
     parser.add_argument("--apply", action="store_true", help="Run the stopped-writer Codex migration transaction")
     parser.add_argument("--recover", action="store_true", help="Recover the pending deployment; requires --apply")
     parser.add_argument("--local-image", action="store_true", help="Deploy a locally built immutable image without a registry pull")
+    parser.add_argument("--bridge", action="store_true", help="Build and start the private Bynara catalog sidecar")
     args = parser.parse_args(argv)
+    if args.bridge and args.recover:
+        parser.error("Recovery uses the recorded bridge configuration")
     if args.recover and args.image:
         parser.error("--recover does not accept an image")
     if not args.recover and (not args.image or not immutable(args.image)):
@@ -1739,6 +1789,8 @@ def main(argv=None):
         return 0
     if not args.apply:
         print("PREVIEW ONLY: no commands executed and no files created.")
+        if args.bridge:
+            print("Build and start the private catalog bridge before maintenance.")
         source = "Verify and pin the local" if args.local_image else "Pre-pull and pin"
         print(f"{source} {args.image}; gate Caddy; stop the only /data writer; verify a private full-volume backup; preview/apply/re-preview the Codex importer; health-check the candidate with Storage unpublished; then commit, publish loopback Storage, and reopen ingress.")
         print("Before the durable commit, failures restore the matching old image/config and, if data may have changed, the verified full-volume backup. A committed candidate is never rolled back to stale data.")
@@ -1756,12 +1808,13 @@ def main(argv=None):
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise DeploymentError("Another deployment or recovery holds the lock.") from None
+        select_rollback_compose()
         docker = Docker()
         if args.recover:
             recover(docker)
         else:
             transaction = uuid.uuid4().hex
-            execute_transaction(docker, args.image, transaction, local=args.local_image)
+            execute_transaction(docker, args.image, transaction, local=args.local_image, bridge=args.bridge)
     finally:
         os.close(descriptor)
     print("Application health and ingress verified; maintenance disabled.")
