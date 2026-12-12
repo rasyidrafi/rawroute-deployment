@@ -8,11 +8,16 @@ services:
     read_only: true
     cap_drop: [ALL]
     networks: [catalog]
+    env_file:
+      - path: ${RAWROUTE_BRIDGE_CONTEXT:-./rawroute-bridge}/.env
+        required: false
+        format: raw
     environment:
       BRIDGE_SOCKET: /socket/catalog.sock
-      BYNARA_API_KEY: ${BYNARA_API_KEY:-}
+      BRIDGE_USAGE_DIR: /usage
     volumes:
       - catalog-socket:/socket
+      - ${RAWROUTE_BRIDGE_USAGE_DIR:-${HOME}/.local/share/rawroute/provider-usage}:/usage:ro
     healthcheck:
       test: ["CMD", "bun", "-e", "fetch('http://localhost/health',{unix:'/socket/catalog.sock'}).then(r=>process.exit(r.ok?0:1))"]
       interval: 10s

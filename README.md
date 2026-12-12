@@ -31,10 +31,10 @@ to the external HTTPS URL. Include both external origins in
 `RAWROUTE_ALLOWED_ORIGINS` in the private runtime env file. Caddy trusts forwarded
 headers from private-network proxies so external HTTPS sessions remain secure.
 
-## Optional Bynara catalog
+## Optional catalog and account bridge
 
 After building RawRoute, add `--bridge` to each deployment that should include
-NaraRouter. Preview first, then append `--apply` to run the transaction.
+the additional model catalogs and provider account overviews. Preview first, then append `--apply` to run the transaction.
 
 ```sh
 git submodule update --init rawroute rawroute-bridge
@@ -48,21 +48,75 @@ backups, Caddy mounts and .env stay in place. Source comes from this checkout.
 
 The sidecar builds before maintenance, has outbound network access and no
 published ports. RawRoute reads its Unix socket through a read-only volume.
-Public pricing needs no cookie. Optionally set BYNARA_API_KEY in the deployment
-.env to restrict the catalog to key access. For development outside Docker,
+Public pricing needs no cookie. The shared catalog always uses provider-wide
+data. Remove any legacy BYNARA_API_KEY filter from deployment configuration
+when migrating. Review auto-enable before syncing a previously filtered list.
+For development outside Docker,
 run `bun start` in rawroute-bridge and set `RAWROUTE_BRIDGE_URL=http://127.0.0.1:3000`
-on the RawRoute server.
+on the RawRoute server for catalog access only.
 
-In the provider's Models tab, link NaraRouter (bynara). Existing custom rates
+Account overviews require the private socket. Docker configures it with
+`--bridge`. For local development, set `BRIDGE_SOCKET` on the bridge and
+`RAWROUTE_BRIDGE_SOCKET` on RawRoute to the same socket path in a private
+directory. The key row opens balance, limits and usage for supported providers.
+The bridge can read selected-key information directly. Optional browser
+sessions, organization keys and CLI quota snapshots are bound to specific
+workspace, provider and key IDs in the source checkout's `rawroute-bridge/.env`.
+See the [binding instructions](rawroute-bridge/README.md#private-credentials).
+Use mode 0600. Only the bridge service receives that file.
+RawRoute detects providers by hostname or linked catalog ID. An exact supported URL takes precedence. For a
+custom HTTPS URL matched by catalog, confirm the destination before sending
+the selected key. Only confirm if that key belongs to the named service.
+
+The Models tab supports `bynara`, `kenari`, `tokenharbor`, `longcat`, `meta`,
+`opendesign` and `openrouter`. RawRoute merges exact native IDs with models.dev.
+See the [provider audit](PROVIDER_AUDIT.md) for scope and limitations. Existing custom rates
 stay local. Reset a linked model to follow its catalog pricing and show active
-discounts. RawRoute refreshes Bynara about every five minutes and keeps the
-upstream catalog on bridge failures. List rates resume at the exact promo end
-even offline. Deployed bridge snapshots retain private runtime files for rollback.
+discounts. RawRoute refreshes linked bridge catalogs about every five minutes and keeps the
+upstream catalog on bridge failures. Writes wait for a complete provider snapshot. Verified list rates resume
+at the exact promo end even offline. Deployed bridge snapshots retain private runtime files for rollback.
 
 Omit `--bridge` to disconnect on the next deployment. To stop a previously
 started sidecar after disconnecting, run
 `RAWROUTE_IMAGE=unused docker compose --profile bridge stop bridge` in the
 deployment directory using the updated Compose file. Existing linked rows remain.
+
+## Optional usage sync from a signed-in computer
+
+The [collector](collector/collect-usage.ts) reads Bynara, Token Harbor,
+LongCat and OpenDesign on the browser host. Each account must correspond
+to the local key selected in [the bridge configuration](rawroute-bridge/README.md#browser-hosted-usage-summaries).
+The collector requires Bun, mise, BrowserSkill, a connected browser and an
+existing SSH connection to the deployment user with a verified host key.
+It opens temporary dashboard tabs and leaves browser credentials on that host.
+
+1. Create `~/.local/share/rawroute/provider-usage` on the deployment host
+   with mode 0700. Its owner must match the bridge UID (1000 in this image).
+   Compose mounts this directory read-only. Use `RAWROUTE_BRIDGE_USAGE_DIR`
+   for a different path. Do not share this directory between deployments.
+2. On the browser host copy `collector/collect-usage.ts` to a private
+   `~/.local/share/rawroute/` directory. In the same directory create a
+   private `collect-usage.json` containing `sshHost` (SSH alias),
+   `sshDirectory` (absolute destination path) and optionally `browserModule`
+   (absolute path to the trusted provider-bridge browser.ts module, default
+   `~/.t3/projects/provider-bridge/browser.ts`) and `browserId`.
+3. Verify the signed-in accounts before running
+   `mise exec -- bun ~/.local/share/rawroute/collect-usage.ts --enroll`.
+   Enrollment pins identity digests locally. Future runs skip mismatches.
+   To change an account, stop the timer, verify the new mapping, remove only
+   its old private pin and summary and repeat enrollment.
+4. Install the two supplied unit files under `~/.config/systemd/user/`,
+   run `systemctl --user daemon-reload` and
+   `systemctl --user enable --now rawroute-provider-usage.timer`.
+   The timer runs every 20 minutes while the user manager is active.
+   Use `systemctl --user start rawroute-provider-usage.service` to refresh
+   immediately and `systemctl --user disable --now rawroute-provider-usage.timer`
+   to stop future runs.
+
+If a browser disconnects, a session expires or SSH fails, the last successful
+summary expires within one hour. Reconnect the browser or sign in again and
+run the service. Check per-provider status through the user service journal.
+No dashboard is published by the collector.
 
 ## Setup (when ready)
 

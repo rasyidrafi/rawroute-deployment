@@ -1,0 +1,10 @@
+[Unit]
+Description=Sync RawRoute provider usage every 20 minutes
+
+[Timer]
+OnActiveSec=20min
+OnUnitActiveSec=20min
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

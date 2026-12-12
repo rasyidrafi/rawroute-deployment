@@ -1501,6 +1501,8 @@ def preflight(docker, image, *, transaction, backup_dir, candidate_stage_compose
 
 
 def execute_transaction(docker, image, transaction, *, local=False, bridge=False):
+    if bridge:
+        check_private_file(SOURCE / "rawroute-bridge" / ".env")
     safe_directory(STATE, 0o700, create=True)
     safe_directory(CONTROL, 0o755, create=True)
     safe_directory(STATE / "transactions", 0o700, create=True)
@@ -1776,7 +1778,7 @@ def main(argv=None):
     parser.add_argument("--apply", action="store_true", help="Run the stopped-writer Codex migration transaction")
     parser.add_argument("--recover", action="store_true", help="Recover the pending deployment; requires --apply")
     parser.add_argument("--local-image", action="store_true", help="Deploy a locally built immutable image without a registry pull")
-    parser.add_argument("--bridge", action="store_true", help="Build and start the private Bynara catalog sidecar")
+    parser.add_argument("--bridge", action="store_true", help="Build and start the private catalog and account sidecar")
     args = parser.parse_args(argv)
     if args.bridge and args.recover:
         parser.error("Recovery uses the recorded bridge configuration")

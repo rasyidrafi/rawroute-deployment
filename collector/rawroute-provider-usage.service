@@ -1,0 +1,10 @@
+[Unit]
+Description=Sync RawRoute provider usage
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/rawroute
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env mise exec -- bun %h/.local/share/rawroute/collect-usage.ts
+UMask=0077
+TimeoutStartSec=8min

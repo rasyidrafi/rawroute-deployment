@@ -449,9 +449,22 @@ class DeploymentTests(unittest.TestCase):
         self.assertFalse((self.control / "maintenance").exists())
         self.assertFalse(deploy.PENDING.exists())
 
+    def test_bridge_credentials_must_be_private_before_start(self):
+        directory = self.root / "rawroute-bridge"
+        directory.mkdir()
+        path = directory / ".env"
+        path.write_text("BYNARA_ONE_SESSION_COOKIE=session=synthetic")
+        path.chmod(0o644)
+        with patch.object(deploy, "SOURCE", self.root):
+            with self.assertRaisesRegex(deploy.DeploymentError, "permissions"):
+                deploy.execute_transaction(self.docker, IMAGE, TRANSACTION, bridge=True)
+        self.assertNotIn("start-bridge", self.docker.events)
+        self.assertFalse(deploy.PENDING.exists())
+
     def test_bridge_snapshot_and_readonly_mount(self):
         self.compose_file.write_text((deploy.SOURCE / "compose.yml").read_text())
-        deploy.execute_transaction(self.docker, IMAGE, TRANSACTION, bridge=True)
+        with patch.object(deploy, "SOURCE", self.root):
+            deploy.execute_transaction(self.docker, IMAGE, TRANSACTION, bridge=True)
         self.assertIn("start-bridge", self.docker.events)
         deploy.select_rollback_compose()
         self.assertIn("catalog-socket:/socket:ro", deploy.ROLLBACK_COMPOSE.read_text())
