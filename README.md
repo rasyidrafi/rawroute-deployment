@@ -83,7 +83,7 @@ deployment directory using the updated Compose file. Existing linked rows remain
 
 ## Optional usage sync from a signed-in computer
 
-The [collector](collector/collect-usage.ts) reads Bynara, Token Harbor,
+The [collector](collector/collect-usage.ts) reads Kenari, Bynara, Token Harbor,
 LongCat and OpenDesign on the browser host. Each account must correspond
 to the local key selected in [the bridge configuration](rawroute-bridge/README.md#browser-hosted-usage-summaries).
 The collector requires Bun, mise, BrowserSkill, a connected browser and an
@@ -112,6 +112,12 @@ It opens temporary dashboard tabs and leaves browser credentials on that host.
    Use `systemctl --user start rawroute-provider-usage.service` to refresh
    immediately and `systemctl --user disable --now rawroute-provider-usage.timer`
    to stop future runs.
+
+For the Kenari Qwen subscriber event, update the browser host's collector
+and enroll the selected Kenari workspace before December 18, 2026 at 07:00 WIB.
+Set `KENARI_PRIMARY_BINDING` and `KENARI_PRIMARY_SUMMARY=1` in the private
+bridge environment. Only a token count, limit and reset time leave the browser
+for this event. Existing installs without a Kenari pin skip this collection.
 
 If a browser disconnects, a session expires or SSH fails, the last successful
 summary expires within one hour. Reconnect the browser or sign in again and

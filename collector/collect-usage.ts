@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const providers = {
+  kenari: "https://kenari.id/overview",
   bynara: "https://router.bynara.id/status",
   tokenharbor: "https://tokenharbor.ai/dashboard/billing",
   longcat: "https://longcat.ai/platform/usage",
@@ -93,7 +94,7 @@ function validateAccount(value: unknown): Account {
 }
 
 // Serialized as one function and evaluated on a task-owned dashboard tab.
-async function readUsage(provider: Provider, origin: string) {
+export async function readUsage(provider: Provider, origin: string) {
   if (location.origin !== origin) throw new Error();
   const signal = AbortSignal.timeout(20_000);
   async function request(path: string, options?: RequestInit) {
@@ -136,7 +137,25 @@ async function readUsage(provider: Provider, origin: string) {
   let scope: "account" | "organization" = "account";
   let account: Account;
 
-  if (provider === "bynara") {
+  if (provider === "kenari") {
+    const workspace = async () => identity((await json("/api/me")).workspace?.id);
+    ids = [await workspace()];
+    const { perks } = await json("/api/subscription");
+    if (await workspace() !== ids[0] || !Array.isArray(perks)) throw new Error();
+    const matches = perks.filter((entry: any) => entry.model === "qwen4-35b-a3b-uncensored"
+      && entry.granted === true && entry.scope === "workspace" && entry.reset === "daily");
+    if (matches.length > 1) throw new Error();
+    const perk = matches[0];
+    const windows: Window[] = [];
+    if (perk && count(perk.expires_at) * 1000 > Date.now()) {
+      const limit = count(perk.cap), used = count(perk.used);
+      const resets = count(perk.resets_at) * 1000;
+      if (limit !== 10_000_000 || used > limit || perk.expires_at !== 1797552000 ||
+          resets !== (Math.floor(Date.now() / 86400000) + 1) * 86400000) throw new Error();
+      windows.push({ label: "Daily tokens", unit: "tokens", limit, used, resets: new Date(resets).toISOString() });
+    }
+    account = { windows };
+  } else if (provider === "bynara") {
     const session = await json("/api/auth/session");
     ids = [identity(session.user?.id)];
     const [credits, quota] = await Promise.all([json("/api/credits"), json("/api/usage/quota")]);
@@ -290,6 +309,7 @@ async function main() {
       const url = providers[provider];
       const pinPath = join(directory, `.${provider}.pin`);
       const pin = await readPin(pinPath);
+      if (provider === "kenari" && ((!pin && !enroll) || Date.now() >= Date.parse("2026-12-18T00:00:00Z"))) continue;
       if (!pin && !enroll) throw new Error();
       const summary = await bridge.withBrowserPage(browserId, url, async (session, command) => {
         let sync: string;
@@ -321,7 +341,7 @@ async function main() {
   }
 }
 
-await main().catch(() => {
+if (import.meta.main) await main().catch(() => {
   for (const provider of Object.keys(providers)) console.error(`${provider}: skipped (collector unavailable)`);
   process.exitCode = 1;
 });
