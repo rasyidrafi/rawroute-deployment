@@ -1,3 +1,6 @@
 [submodule "rawroute"]
 	path = rawroute
 	url = https://github.com/rasyidrafi/rawroute.git
+[submodule "rawroute-bridge"]
+	path = rawroute-bridge
+	url = https://github.com/rasyidrafi/rawroute-bridge.git
