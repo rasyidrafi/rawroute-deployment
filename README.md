@@ -69,7 +69,7 @@ custom HTTPS URL matched by catalog, confirm the destination before sending
 the selected key. Only confirm if that key belongs to the named service.
 
 The Models tab supports `bynara`, `kenari`, `tokenharbor`, `longcat`, `meta`,
-`opendesign` and `openrouter`. RawRoute merges exact native IDs with models.dev.
+`opendesign`, `openrouter`, `nous` and `tokenrouter`. RawRoute merges exact native IDs with models.dev.
 See the [provider audit](PROVIDER_AUDIT.md) for scope and limitations. Existing custom rates
 stay local. Reset a linked model to follow its catalog pricing and show active
 discounts. RawRoute refreshes linked bridge catalogs about every five minutes and keeps the
