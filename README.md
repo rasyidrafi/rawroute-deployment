@@ -37,7 +37,7 @@ After building RawRoute, add `--bridge` to each deployment that should include
 the additional model catalogs and provider account overviews. Preview first, then append `--apply` to run the transaction.
 
 ```sh
-git submodule update --init rawroute rawroute-bridge
+git submodule update --init --recursive rawroute rawroute-bridge
 python3 build.py
 python3 deploy.py --bridge --local-image "rawroute-local:sha-$(git -C rawroute rev-parse HEAD)"
 ```
