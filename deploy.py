@@ -469,7 +469,7 @@ def wait_healthy(docker, identifier, image_id, timeout=240):
             return container
         if health == "unhealthy" or time.monotonic() >= deadline:
             raise DeploymentError("The application did not become healthy before the recovery deadline.")
-        time.sleep(2)
+        time.sleep(0.25)
 
 
 def check_volume_mount(container):

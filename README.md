@@ -168,6 +168,8 @@ Initial login uses password `123456` and requires a password change.
    After Storage is published, recovery never restores stale data; it resumes the
    committed candidate.
 
+During startup Docker checks readiness every 500 ms so both application starts
+can proceed promptly. Normal health checks run every two seconds.
 Downloads and image validation are outside downtime. Downtime includes drain,
 full backup, offline migration, and candidate startup/readiness; large data
 volumes increase it. Existing AI streams may finish during drain, but are not
