@@ -229,3 +229,13 @@ deployments or external Compose operations alongside this script's lock.
 ```sh
 python3 -m unittest -v
 ```
+
+## Codex Live
+
+Connect a Codex OAuth account in the workspace. Use a workspace API key without a spend cap (metered Live billing is not supported). The catalog lists `codex/gpt-live-1.1-codex` as `openai-realtime`. Availability depends on the upstream account.
+
+1. Send a bearer-authenticated multipart `POST /v1/realtime/calls` with the WebRTC offer string in `sdp` and JSON text in `session`, e.g. `{"type":"realtime","model":"gpt-live-1.1-codex","output_modalities":["audio"]}`.
+2. Use the 201 SDP answer as the remote description. Take the last segment of the response's `Location` and open `wss://<host>/v1/realtime?call_id=<id>` with the same bearer key within 60 seconds. Keep the key server-side. The sideband forwards native Codex Live V3 events, including `delegation.created` and `delegation.context.append`. Audio travels directly over WebRTC.
+3. Close the sideband to end the call. In **Gateway → Realtime**, workspace admins can inspect the account, key name/ID and duration, force stop, or retry an unconfirmed hangup.
+
+The single gateway process rotates through idle enabled accounts in the key's workspace. It reserves each upstream account identity once across workspaces, including connection setup and hangup. HTTP 409 means all eligible accounts are busy. A failed hangup keeps that account blocked until a successful retry. Locks are in memory and cannot coordinate separate installations or track calls made outside RawRoute.
