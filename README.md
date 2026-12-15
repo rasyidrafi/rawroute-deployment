@@ -230,7 +230,15 @@ deployments or external Compose operations alongside this script's lock.
 python3 -m unittest -v
 ```
 
-## Codex Live
+## Realtime access
+
+See [RawRoute’s external app guide](rawroute/README.md#realtime-for-external-apps)
+for WebSocket voice, WebRTC, temporary client secrets and experimental Skydive.
+Use the [Rosetta fork](rawroute/vendor/rosetta-ai/README.md#realtime) for browser
+connections and event translation. Keep WebSocket upgrades enabled and forward
+the `Sec-WebSocket-Protocol` header without logging it.
+
+### Native Codex Live
 
 Connect a Codex OAuth account in the workspace. Use a workspace API key without a spend cap (metered Live billing is not supported). The catalog lists `codex/gpt-live-1.1-codex` as `openai-realtime`. Availability depends on the upstream account.
 
