@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Preview or run the stopped-writer Codex credential deployment transaction."""
+"""Preview or run the stopped-writer deployment transaction."""
 
 import argparse
 import errno
@@ -31,7 +31,7 @@ ACTIVE = STATE / "active.json"
 COMPOSE = SOURCE / "compose.yml"
 ROLLBACK_COMPOSE = SOURCE / "compose.rollback.yml"
 RUNTIME_ENV = STATE / "runtime.env"
-BACKUPS = ROOT / "backups"
+BACKUPS = Path(os.environ.get("RAWROUTE_DEPLOYMENT_BACKUPS") or Path.home() / "rawroute-deployment-backups").expanduser()
 VOLUME = "rawroute-production-data"
 PROJECT = "rawroute-production"
 APP_SERVICE = "rawroute"
@@ -63,6 +63,7 @@ DIAGNOSTIC_OPERATIONS = frozenset({
     "stop prior application and verify idle volume", "snapshot stopped volume",
     "verify stopped-volume snapshot", "preview Codex migration", "apply Codex migration",
     "snapshot post-migration volume", "validate post-migration state",
+    "preview model pricing cleanup", "apply model pricing cleanup", "validate model pricing cleanup",
     "boot candidate without Storage", "commit and reopen ingress",
     "rollback to prior deployment", "recover committed candidate",
     "recover prior committed deployment", "resume interrupted deployment",
@@ -397,6 +398,22 @@ class Docker:
         except (ValueError, json.JSONDecodeError):
             raise DeploymentError("The usage migration returned an invalid result.") from None
 
+    def model_pricing_groups_removal(self, image, volume, backup_root, transaction, helper, *, apply):
+        command = ["docker", "run", "--rm", "--name", helper, "--label", f"{HELPER_LABEL}={transaction}",
+                   "--network", "none", "--user", "0:0", "--mount", f"type=volume,src={volume},dst=/data,volume-nocopy",
+                   "--mount", f"type=bind,src={backup_root},dst=/backup", "--entrypoint", "bun", image,
+                   "run", "--no-env-file", "migrations/model-pricing-groups-removal.js", "--sqlite", "/data/rawroute.sqlite"]
+        if apply:
+            command.extend(["--apply", "--writers-stopped", "--backup", "/backup/model-pricing-groups-removal.sqlite"])
+        try:
+            result = json.loads(self.run(command, capture=True, timeout=IMPORT_TIMEOUT))
+            if (not isinstance(result, dict) or not isinstance(result.get("required"), bool)
+                    or not isinstance(result.get("applied"), bool) or type(result.get("changedDocuments")) is not int):
+                raise ValueError
+            return result
+        except (ValueError, json.JSONDecodeError):
+            raise DeploymentError("The model pricing cleanup migration returned an invalid result.") from None
+
     def helper_preflight(self, image, backup_root):
         command = [
             "docker", "run", "--rm", "--network", "none", "--user", "0:0",
@@ -404,6 +421,7 @@ class Docker:
             "--entrypoint", "/bin/sh", image, "-ec",
             "test -f /app/dist/migrations/codex-credentials.js; "
             "test -f /app/dist/migrations/usage-protocol-converted.js; "
+            "test -f /app/dist/migrations/model-pricing-groups-removal.js; "
             "command -v tar >/dev/null; "
             "tar --help | grep -q -- --xattrs; "
             "tar --help | grep -q -- --acls; "
@@ -1626,6 +1644,24 @@ def execute_transaction(docker, image, transaction, *, local=False, bridge=False
             if (usage_applied.get("applied") is not True or usage_applied["count"] != usage_before["count"]
                     or usage_after["required"] or usage_after["count"] != 0):
                 raise DeploymentError("The usage migration did not match its stopped-writer preview.")
+        operation = "preview model pricing cleanup"
+        cleanup_before = docker.model_pricing_groups_removal(record["target_image_id"], VOLUME, migration_backup_dir, transaction,
+                                                             helper_name(transaction, "pricing-cleanup-preview"), apply=False)
+        last_completed_operation = operation
+        if cleanup_before["required"]:
+            tx.save(phase="migration-intent", data_may_change=True)
+            operation = "apply model pricing cleanup"
+            cleanup_applied = docker.model_pricing_groups_removal(record["target_image_id"], VOLUME, migration_backup_dir, transaction,
+                                                                  helper_name(transaction, "pricing-cleanup-apply"), apply=True)
+            last_completed_operation = operation
+            operation = "validate model pricing cleanup"
+            cleanup_after = docker.model_pricing_groups_removal(record["target_image_id"], VOLUME, migration_backup_dir, transaction,
+                                                                helper_name(transaction, "pricing-cleanup-validate"), apply=False)
+            if (cleanup_applied.get("applied") is not True or cleanup_applied["required"]
+                    or cleanup_applied["changedDocuments"] != cleanup_before["changedDocuments"]
+                    or cleanup_after["required"] or cleanup_after["changedDocuments"] != 0):
+                raise DeploymentError("The model pricing cleanup migration did not match its stopped-writer preview.")
+            last_completed_operation = operation
         operation = "boot candidate without Storage"
         tx.save(phase="migration-complete")
 
@@ -1775,7 +1811,7 @@ def select_rollback_compose():
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", nargs="?", help="Published image with a :sha-<commit> tag or @sha256:<digest>")
-    parser.add_argument("--apply", action="store_true", help="Run the stopped-writer Codex migration transaction")
+    parser.add_argument("--apply", action="store_true", help="Run the stopped-writer deployment and migration transaction")
     parser.add_argument("--recover", action="store_true", help="Recover the pending deployment; requires --apply")
     parser.add_argument("--local-image", action="store_true", help="Deploy a locally built immutable image without a registry pull")
     parser.add_argument("--bridge", action="store_true", help="Build and start the private catalog and account sidecar")
@@ -1794,7 +1830,7 @@ def main(argv=None):
         if args.bridge:
             print("Build and start the private catalog bridge before maintenance.")
         source = "Verify and pin the local" if args.local_image else "Pre-pull and pin"
-        print(f"{source} {args.image}; gate Caddy; stop the only /data writer; verify a private full-volume backup; preview/apply/re-preview the Codex importer; health-check the candidate with Storage unpublished; then commit, publish loopback Storage, and reopen ingress.")
+        print(f"{source} {args.image}; gate Caddy; stop the only /data writer; verify a private full-volume backup; preview/apply/re-preview offline migrations; health-check the candidate with Storage unpublished; then commit, publish loopback Storage, and reopen ingress.")
         print("Before the durable commit, failures restore the matching old image/config and, if data may have changed, the verified full-volume backup. A committed candidate is never rolled back to stale data.")
         return 0
 

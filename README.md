@@ -46,6 +46,10 @@ From a separate worktree, export `RAWROUTE_DEPLOYMENT_ROOT` pointing to the
 existing deployment directory for both deploy and recovery. Its private state,
 backups, Caddy mounts and .env stay in place. Source comes from this checkout.
 
+Private deployment backups are written under `~/rawroute-deployment-backups` by
+default; set `RAWROUTE_DEPLOYMENT_BACKUPS` to use another private directory and
+pass the same setting to recovery. Keep backups off constrained data mounts.
+
 The sidecar builds before maintenance, has outbound network access and no
 published ports. RawRoute reads its Unix socket through a read-only volume.
 Public pricing needs no cookie. The shared catalog always uses provider-wide
@@ -157,8 +161,10 @@ Initial login uses password `123456` and requires a password change.
 3. Gracefully stop the only `/data` writer (60-second grace) and verify the
    volume is idle. Create and verify a private, full-volume backup containing
    SQLite/WAL, CLIProxy auth/config, and Storage state.
-4. Run the candidate Codex importer preview, apply with `--writers-stopped`,
-   and re-preview with network disabled and explicit legacy paths.
+4. Run the required offline migrations (Codex credentials, usage protocol, and
+   model pricing grouping cleanup) with preview, apply under `--writers-stopped`,
+   and re-preview with network disabled. Each applied migration keeps a verified
+   database backup.
 5. Start the candidate with CLIProxy settings removed and Storage host publishing
    disabled. Require database and internal Storage readiness, exact image/volume,
    and verify port 9000 is not reachable on the host.
