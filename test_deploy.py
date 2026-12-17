@@ -182,6 +182,7 @@ class FakeDocker:
         self.snapshots = {}
         self.preview_snapshots = []
         self.migration_required = True
+        self.cleanup_required = True
         self.preview_count = 0
         self.fail = None
         self.bad_loopback = False
@@ -371,6 +372,23 @@ class FakeDocker:
                 raise deploy.DeploymentError("Usage migration failed.")
             return {"required": True, "count": 1, "applied": False}
         return {"required": False, "count": 0, "applied": False}
+
+    def model_pricing_groups_removal(self, image, volume, backup_root, transaction, helper, *, apply):
+        if self.fail == "cleanup-migration":
+            if apply:
+                self.volume_data["database"] = "partially cleaned"
+                raise deploy.DeploymentError("Model pricing cleanup migration failed.")
+            return {"applied": False, "required": True, "changedDocuments": 1}
+        required = self.cleanup_required
+        if apply:
+            if not required:
+                return {"applied": False, "required": False, "changedDocuments": 0}
+            self.events.append("cleanup-apply")
+            self.volume_data["database"] = "pricing groups removed"
+            self.cleanup_required = False
+            return {"applied": True, "required": False, "changedDocuments": 1}
+        self.events.append("cleanup-preview")
+        return {"applied": False, "required": required, "changedDocuments": 1 if required else 0}
 
     def stop_helpers(self, transaction):
         self.events.append("stop-helpers")
@@ -689,6 +707,9 @@ class DeploymentTests(unittest.TestCase):
         self.assertLess(events.index("import-apply"), events.index("snapshot-postapply"))
         self.assertLess(events.index("snapshot-postapply"), events.index("import-preview", events.index("snapshot-postapply")))
         self.assertLess(events.index("import-apply"), events.index("start-candidate-stage"))
+        self.assertLess(events.index("cleanup-preview", events.index("import-apply")), events.index("cleanup-apply"))
+        self.assertLess(events.index("cleanup-apply"), events.index("start-candidate-stage"))
+        self.assertLess(events.index("cleanup-apply"), events.index("cleanup-preview", events.index("cleanup-apply")))
         self.assertLess(events.index("start-candidate-stage"), events.index("start-candidate-final"))
         self.assertLess(events.index("commit-before-storage"), events.index("start-candidate-final"))
         self.assertEqual(events.count("import-preview"), 2)
@@ -740,6 +761,13 @@ class DeploymentTests(unittest.TestCase):
     def test_usage_migration_failure_restores_volume_and_old_service(self):
         self.docker.fail = "usage-migration"
         with self.assertRaisesRegex(deploy.DeploymentError, "Usage migration failed"):
+            self.run_transaction()
+        self.assertIn("restore", self.docker.events)
+        self.assert_old_healthy_and_restored()
+
+    def test_model_pricing_cleanup_migration_failure_restores_volume_and_old_service(self):
+        self.docker.fail = "cleanup-migration"
+        with self.assertRaisesRegex(deploy.DeploymentError, "Model pricing cleanup migration failed"):
             self.run_transaction()
         self.assertIn("restore", self.docker.events)
         self.assert_old_healthy_and_restored()
@@ -1320,6 +1348,35 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(apply_args[apply_args.index("--backup-dir") + 1], "/backup/importer")
         with self.assertRaisesRegex(deploy.DeploymentError, "disposable snapshot"):
             runner.importer(TARGET_REF, deploy.VOLUME, self.backups, TRANSACTION, "bad-preview", apply=False)
+
+    def test_model_pricing_cleanup_command_is_networkless_and_uses_bundled_paths(self):
+        runner = deploy.Docker()
+        preview_report = {"applied": False, "required": True, "changedDocuments": 4}
+        with patch.object(runner, "run", return_value=json.dumps(preview_report)) as run:
+            result = runner.model_pricing_groups_removal(
+                TARGET_REF, deploy.VOLUME, self.backups, TRANSACTION, "preview-helper", apply=False,
+            )
+        self.assertEqual(result, preview_report)
+        preview_args = run.call_args.args[0]
+        self.assertEqual(preview_args[preview_args.index("--network") + 1], "none")
+        self.assertEqual(preview_args[preview_args.index("--user") + 1], "0:0")
+        mounts = [preview_args[index + 1] for index, value in enumerate(preview_args) if value == "--mount"]
+        self.assertIn(f"src={deploy.VOLUME},dst=/data,volume-nocopy", mounts[0])
+        self.assertNotIn("readonly", mounts[0])
+        self.assertIn("dst=/backup", mounts[1])
+        self.assertIn("migrations/model-pricing-groups-removal.js", preview_args)
+        self.assertNotIn("--apply", preview_args)
+
+        apply_report = {"applied": True, "required": False, "changedDocuments": 4}
+        with patch.object(runner, "run", return_value=json.dumps(apply_report)) as apply_run:
+            result = runner.model_pricing_groups_removal(
+                TARGET_REF, deploy.VOLUME, self.backups, TRANSACTION, "apply-helper", apply=True,
+            )
+        self.assertEqual(result, apply_report)
+        apply_args = apply_run.call_args.args[0]
+        self.assertIn("--apply", apply_args)
+        self.assertEqual(apply_args[apply_args.index("--writers-stopped")], "--writers-stopped")
+        self.assertEqual(apply_args[apply_args.index("--backup") + 1], "/backup/model-pricing-groups-removal.sqlite")
 
     def test_restore_command_syncs_volume_after_extract_and_compare(self):
         runner = deploy.Docker()
