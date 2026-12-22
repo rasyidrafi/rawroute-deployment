@@ -395,6 +395,19 @@ class FakeDocker:
 
 
 class DeploymentTests(unittest.TestCase):
+    @patch("deploy.time.sleep")
+    def test_startup_health_retries_transient_failure_but_still_fails_closed(self, sleep):
+        docker = unittest.mock.Mock()
+        docker.run.side_effect = [deploy.DeploymentError("busy"), None]
+        deploy.check_startup_health(docker, "candidate", deploy.HEALTH_SCRIPT)
+        self.assertEqual(docker.run.call_count, 2)
+        sleep.assert_called_once_with(1)
+        docker.run.reset_mock()
+        docker.run.side_effect = deploy.DeploymentError("unhealthy")
+        with self.assertRaises(deploy.DeploymentError):
+            deploy.check_startup_health(docker, "previous", deploy.OLD_HEALTH_SCRIPT)
+        self.assertEqual(docker.run.call_count, 4)
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)

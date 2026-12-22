@@ -477,6 +477,18 @@ def compose_service_hash(docker, image, file, service):
     return digest
 
 
+def check_startup_health(docker, identifier, script):
+    # A first successful Compose probe can precede a busy startup interval.
+    for attempt in range(4):
+        try:
+            docker.run(["docker", "exec", identifier, "bun", "-e", script], timeout=10)
+            return
+        except DeploymentError:
+            if attempt == 3:
+                raise
+            time.sleep(1)
+
+
 def wait_healthy(docker, identifier, image_id, timeout=240):
     deadline = time.monotonic() + timeout
     while True:
@@ -1020,7 +1032,7 @@ class Transaction:
             raise DeploymentError("The previous Storage API became reachable before its recovery commit.")
         if previous.get("State", {}).get("Health", {}).get("Status") != "healthy":
             raise DeploymentError("The previous application did not become healthy after restoration.")
-        self.docker.run(["docker", "exec", identifiers[0], "bun", "-e", OLD_HEALTH_SCRIPT], timeout=10)
+        check_startup_health(self.docker, identifiers[0], OLD_HEALTH_SCRIPT)
         self.record["old_container"] = identifiers[0]
 
     def start_previous_committed(self):
@@ -1052,7 +1064,7 @@ class Transaction:
         check_storage_binding(previous)
         if previous.get("State", {}).get("Health", {}).get("Status") != "healthy":
             raise DeploymentError("The previous application did not become healthy after restoration.")
-        self.docker.run(["docker", "exec", identifiers[0], "bun", "-e", OLD_HEALTH_SCRIPT], timeout=10)
+        check_startup_health(self.docker, identifiers[0], OLD_HEALTH_SCRIPT)
         if not storage_port_open():
             raise DeploymentError("The previous Storage loopback listener is not reachable.")
         self.record["old_container"] = identifiers[0]
@@ -1183,7 +1195,7 @@ class Transaction:
             raise DeploymentError("The loopback Storage API is reachable before the durable commit boundary.")
         if candidate.get("State", {}).get("Health", {}).get("Status") != "healthy":
             raise DeploymentError("The candidate application did not become healthy.")
-        self.docker.run(["docker", "exec", identifiers[0], "bun", "-e", HEALTH_SCRIPT], timeout=10)
+        check_startup_health(self.docker, identifiers[0], HEALTH_SCRIPT)
         self.record["candidate_container"] = identifiers[0]
         return identifiers[0]
 
@@ -1211,7 +1223,7 @@ class Transaction:
         check_storage_binding(candidate)
         if candidate.get("State", {}).get("Health", {}).get("Status") != "healthy":
             raise DeploymentError("The committed candidate did not become healthy with Storage published.")
-        self.docker.run(["docker", "exec", identifiers[0], "bun", "-e", HEALTH_SCRIPT], timeout=10)
+        check_startup_health(self.docker, identifiers[0], HEALTH_SCRIPT)
         if not storage_port_open():
             raise DeploymentError("The committed Storage loopback listener is not reachable.")
         self.record["candidate_container"] = identifiers[0]
@@ -1271,7 +1283,7 @@ class Transaction:
             candidate = wait_healthy(self.docker, candidate_ids[0], self.record["target_image_id"])
             check_candidate_engine_settings(candidate)
             check_storage_binding(candidate)
-            self.docker.run(["docker", "exec", candidate_ids[0], "bun", "-e", HEALTH_SCRIPT], timeout=10)
+            check_startup_health(self.docker, candidate_ids[0], HEALTH_SCRIPT)
             if not storage_port_open():
                 raise DeploymentError("The committed Storage loopback listener is not reachable.")
             disable_maintenance(transaction)
