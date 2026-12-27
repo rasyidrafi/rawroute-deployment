@@ -17,6 +17,23 @@
         respond "RawRoute is being updated. Please try again shortly." 503
     }
     handle {
+        @inference {
+            method POST
+            path /v1/responses /v1/chat/completions /v1/messages /openai/v1/responses /openai/v1/chat/completions /anthropic/v1/messages
+        }
+        reverse_proxy @inference rawroute:8080 {
+            flush_interval -1
+            header_up -Cf-*
+            header_up -Cdn-Loop
+            header_up -Cookie
+            header_up -Forwarded
+            header_up -X-Real-IP
+            header_up -X-Forwarded-For
+            header_up -X-Forwarded-Host
+            header_up -X-Stainless-*
+            header_up -Sec-Fetch-*
+            header_up -Referer
+        }
         reverse_proxy rawroute:8080 {
             # Stream immediately. Do not retry AI requests during replacement.
             flush_interval -1
