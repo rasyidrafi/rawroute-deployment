@@ -4,13 +4,18 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
 import os
+import re
+import shutil
+import socket
 from pathlib import Path
 import stat
 import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
+import urllib.request
 from unittest.mock import patch
 
 import deploy
@@ -480,6 +485,38 @@ class DeploymentTests(unittest.TestCase):
         self.assertFalse((self.control / "maintenance").exists())
         self.assertFalse(deploy.PENDING.exists())
 
+    def test_bridge_start_failure_does_not_stop_old_writer(self):
+        self.compose_file.write_text((deploy.SOURCE / "compose.yml").read_text())
+        original = self.docker.compose
+        def fail_bridge(*args, **kwargs):
+            if "--profile" in args:
+                raise deploy.DeploymentError("bridge failed")
+            return original(*args, **kwargs)
+        with patch.object(self.docker, "compose", side_effect=fail_bridge), patch.object(deploy, "SOURCE", self.root):
+            with self.assertRaises(deploy.DeploymentError):
+                deploy.execute_transaction(self.docker, IMAGE, TRANSACTION, bridge=True)
+        self.assert_old_healthy_and_restored()
+        self.assertNotIn("stop-old", self.docker.events)
+
+    def test_failed_initial_gate_does_not_stop_old_writer(self):
+        with patch.object(self.docker.ingress, "assert_gated", side_effect=deploy.DeploymentError("gate failed")):
+            with self.assertRaises(deploy.DeploymentError):
+                self.run_transaction()
+        self.assert_old_healthy_and_restored()
+        self.assertNotIn("stop-old", self.docker.events)
+
+    def test_interrupted_pre_stop_abort_can_be_recovered(self):
+        with patch.object(self.docker.ingress, "assert_gated", side_effect=deploy.DeploymentError("gate failed")):
+            with patch.object(deploy, "disable_maintenance", side_effect=OSError("interrupted")):
+                with self.assertRaises(deploy.DeploymentError):
+                    self.run_transaction()
+        record = deploy.read_pending()
+        self.assertTrue(record["precutover_abort_safe"])
+        self.assertTrue(record["backup"].endswith("/volume.tar"))
+        deploy.recover(self.docker)
+        self.assert_old_healthy_and_restored()
+        self.assertNotIn("stop-old", self.docker.events)
+
     def test_bridge_credentials_must_be_private_before_start(self):
         directory = self.root / "rawroute-bridge"
         directory.mkdir()
@@ -890,6 +927,28 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("recovery=intervention-required", output.getvalue())
         self.assertTrue((self.control / "maintenance").exists())
         self.assertTrue(deploy.PENDING.exists())
+
+    def test_recover_legacy_empty_backup_after_old_boot_failure(self):
+        self.docker.fail = "snapshot"
+        original = self.docker.compose
+
+        def fail_restart(image, *args, **kwargs):
+            if args[:1] == ("up",):
+                raise deploy.DeploymentError("synthetic old boot failure")
+            return original(image, *args, **kwargs)
+
+        with patch.object(self.docker, "compose", side_effect=fail_restart):
+            with self.assertRaisesRegex(deploy.DeploymentError, "snapshot failure"):
+                self.run_transaction()
+        record = deploy.read_pending()
+        self.assertEqual(record["phase"], "rollback-committed-recovery-needed")
+        self.assertFalse(record["data_may_change"])
+        record.pop("precutover_abort_safe")
+        record["backup"] = ""
+        deploy.save_json(deploy.PENDING, record)
+        deploy.recover(self.docker)
+        self.assert_old_healthy_and_restored()
+        self.assertNotIn("restore", self.docker.events)
 
     def test_volume_restore_failure_keeps_gate_and_recovery_journal(self):
         self.docker.fail = "apply"
@@ -1474,6 +1533,86 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(ingress.scheme, "http")
         self.assertEqual(ingress.port, server.server_port)
         ingress.assert_gated()
+
+
+class OfflineIntegrationTests(unittest.TestCase):
+    def test_compose_hashes_match_current_and_preserve_legacy(self):
+        if not shutil.which("docker"):
+            self.skipTest("Docker Compose CLI unavailable")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("compose.yml", "compose.rollback.yml", "compose.rollback.current.yml"):
+                text = (deploy.SOURCE / name).read_text()
+                if name == "compose.rollback.yml":
+                    text = re.sub(r'path: \./\.state/transactions/[0-9a-f]+/runtime.env', 'path: ./.state/runtime.env', text)
+                else:
+                    self.assertIn("start_interval: 500ms", text)
+                (root / name).write_text(text)
+            (root / ".state").mkdir()
+            (root / ".state/runtime.env").write_text("SYNTHETIC=value\n")
+            env = {"PATH": os.environ["PATH"], "HOME": directory, "RAWROUTE_HOST": "example.test", "RAWROUTE_IMAGE": "example/app:test"}
+            def fingerprint(name):
+                result = subprocess.run(["docker", "compose", "-f", str(root / name), "config", "--hash", "rawroute"],
+                                        env=env, capture_output=True, text=True)
+                if result.returncode and "compose" in result.stderr.lower() and "not a docker command" in result.stderr.lower():
+                    self.skipTest("Docker Compose CLI unavailable")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout.strip().split()[-1]
+            current = fingerprint("compose.yml")
+            legacy = fingerprint("compose.rollback.yml")
+            self.assertEqual(current, fingerprint("compose.rollback.current.yml"))
+            self.assertNotEqual(current, legacy)
+            for running, expected in ((legacy, "compose.rollback.yml"), (current, "compose.rollback.current.yml")):
+                with patch.object(deploy, "ROLLBACK_COMPOSE", deploy.SOURCE / "compose.rollback.yml"), patch.object(deploy, "Docker") as adapter:
+                    docker = adapter.return_value
+                    docker.inspect.return_value = {"Config": {"Image": IMAGE, "Labels": {"com.docker.compose.config-hash": running}}}
+                    docker.compose.side_effect = lambda image, *args, file, capture: "container" if args[0] == "ps" else fingerprint(file.name)
+                    deploy.select_running_rollback_compose(docker, IMAGE)
+                    self.assertEqual(deploy.ROLLBACK_COMPOSE.name, expected)
+
+    @unittest.skipUnless(shutil.which("caddy"), "Caddy executable unavailable")
+    def test_actual_caddy_inference_header_forwarding(self):
+        received = []
+        class Upstream(BaseHTTPRequestHandler):
+            def do_POST(self):
+                received.append(dict(self.headers))
+                self.send_response(200)
+                self.end_headers()
+            def log_message(self, *args):
+                pass
+        server = HTTPServer(("127.0.0.1", 0), Upstream)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with tempfile.TemporaryDirectory() as directory:
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            config = (deploy.SOURCE / "Caddyfile").read_text().replace("/srv/control", directory).replace("rawroute:8080", f"127.0.0.1:{server.server_port}")
+            path = Path(directory) / "Caddyfile"
+            path.write_text(config.replace("{", "{\n    admin off", 1))
+            process = subprocess.Popen(["caddy", "run", "--config", str(path), "--adapter", "caddyfile"],
+                                       env={"PATH": os.environ["PATH"], "HOME": directory, "RAWROUTE_SITE": f"http://127.0.0.1:{port}"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                for attempt in range(50):
+                    try:
+                        req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/responses", data=b"{}", headers={"X-Forwarded-Proto": "https", "Cookie": "private=1", "Cf-Connecting-Ip": "1.2.3.4", "Authorization": "Bearer synthetic"})
+                        with urllib.request.urlopen(req, timeout=1) as response:
+                            self.assertEqual(response.status, 200)
+                        break
+                    except OSError:
+                        if attempt == 49:
+                            raise
+                        time.sleep(.1)
+                headers = {k.lower(): v for k, v in received[0].items()}
+                self.assertEqual(headers["x-forwarded-proto"], "https")
+                self.assertNotIn("cookie", headers)
+                self.assertNotIn("cf-connecting-ip", headers)
+                self.assertEqual(headers["authorization"], "Bearer synthetic")
+            finally:
+                process.terminate()
+                process.wait(timeout=5)
 
 
 if __name__ == "__main__":

@@ -936,6 +936,17 @@ class Transaction:
         self.record.clear()
         self.record.update(updated)
 
+    def abort_before_stop(self):
+        """Remove our gate without disturbing the verified, untouched writer."""
+        old = self.docker.inspect(self.record["old_container"])
+        check_service_container(old, image_id=self.record["old_image_id"], running=True)
+        if (old.get("State", {}).get("Health", {}).get("Status") != "healthy"
+                or self.docker.volume_users() != [self.record["old_container"]]):
+            raise DeploymentError("The previous writer cannot be verified; recovery is required.")
+        disable_maintenance(self.record["transaction"])
+        clear_pending()
+        cleanup_transaction_directory(self.record["transaction"])
+
     def complete(self, image, image_id, **details):
         if maintenance_present():
             raise DeploymentError("Cannot complete a deployment while maintenance is enabled.")
@@ -1568,12 +1579,12 @@ def execute_transaction(docker, image, transaction, *, local=False, bridge=False
         )
         if ROLLBACK_COMPOSE.name == "compose.final.yml":
             record["previous_bridge_compose"] = str(ROLLBACK_COMPOSE)
+        record.update({"backup": str(backup), "precutover_abort_safe": True})
         if bridge:
             record["bridge_compose"] = str(candidate_compose)
             docker.compose(record["target_ref"], "--profile", "bridge", "up", "-d", "--build",
                            "--wait", "--wait-timeout", "60", "bridge")
         last_completed_operation = operation
-        record.update({"backup": str(backup)})
         tx = Transaction(docker, record, candidate_stage_compose, candidate_compose,
                          rollback_stage_compose, ingress)
         operation = "persist initial journal"
@@ -1587,6 +1598,7 @@ def execute_transaction(docker, image, transaction, *, local=False, bridge=False
         tx.save(phase="maintenance", gate_verified=True)
         last_completed_operation = operation
         operation = "stop prior application and verify idle volume"
+        tx.save(precutover_abort_safe=False)
         docker.run(["docker", "stop", "--time", "60", record["old_container"]], timeout=75)
         old_after_stop = docker.inspect(record["old_container"])
         check_service_container(old_after_stop, image_id=record["old_image_id"], running=False)
@@ -1689,9 +1701,6 @@ def execute_transaction(docker, image, transaction, *, local=False, bridge=False
         gate_removed = tx.traffic_may_have_opened
         return 0
     except BaseException as error:
-        if tx is None and record is not None:
-            tx = Transaction(docker, record, candidate_stage_compose, candidate_compose,
-                             rollback_stage_compose, None)
         if tx is not None and tx.completed:
             return 0
         failure_phase = record.get("phase") if isinstance(record, dict) else "startup"
@@ -1709,7 +1718,14 @@ def execute_transaction(docker, image, transaction, *, local=False, bridge=False
             candidate_opened = phase in {"storage-opening", "storage-ready", "opened", "committed", "committed-recovery-needed"}
             if phase == "opening" and not maintenance_present():
                 candidate_opened = True
-            if previous_opened:
+            if record.get("precutover_abort_safe") is True:
+                recovery_outcome = "intervention-required"
+                try:
+                    tx.abort_before_stop()
+                    recovery_outcome = "recovered"
+                except BaseException:
+                    pass
+            elif previous_opened:
                 recovery_outcome = "intervention-required"
                 try:
                     tx.recover_previous_committed()
@@ -1774,7 +1790,9 @@ def recover_record(docker, record):
             or not rollback_stage_compose.is_file()):
         raise DeploymentError("The candidate Compose record needed for recovery is missing.")
     backup = Path(record["backup"])
-    if (backup.name != "volume.tar" or backup.parent.parent != BACKUPS
+    legacy_empty_backup = (record["backup"] == "" and not record.get("data_may_change")
+                           and record.get("phase") in {"rollback-committed", "rollback-committed-recovery-needed"})
+    if not legacy_empty_backup and (backup.name != "volume.tar" or backup.parent.parent != BACKUPS
             or not backup.parent.name.endswith("-" + transaction)):
         raise DeploymentError("The recovery backup path is outside this transaction's private backup directory.")
     if record.get("maintenance_before") is not False:
@@ -1783,6 +1801,9 @@ def recover_record(docker, record):
     ingress = find_ingress(docker, proxy_image)
     tx = Transaction(docker, record, candidate_stage_compose, candidate_compose,
                      rollback_stage_compose, ingress)
+    if record.get("precutover_abort_safe") is True:
+        tx.abort_before_stop()
+        return
     phase = record.get("phase")
     if phase in {"rollback-old-start", "rollback-storage-opening", "rollback-storage-ready", "rollback-opening",
                  "rollback-opened", "rollback-committed", "rollback-committed-recovery-needed"}:
@@ -1807,7 +1828,10 @@ def select_rollback_compose():
     global ROLLBACK_COMPOSE
     previous = None
     if check_private_file(PENDING):
-        previous = read_pending().get("previous_bridge_compose")
+        pending = read_pending()
+        previous = pending.get("previous_bridge_compose")
+        if not previous and pending.get("previous_compose") == str(SOURCE / "compose.rollback.current.yml"):
+            ROLLBACK_COMPOSE = SOURCE / "compose.rollback.current.yml"
     elif check_private_file(ACTIVE):
         previous = json.loads(ACTIVE.read_text()).get("bridge_compose")
     if previous:
@@ -1818,6 +1842,24 @@ def select_rollback_compose():
         check_private_file(path, required=True)
         check_private_file(path.parent / "runtime.env", required=True)
         ROLLBACK_COMPOSE = path
+
+
+def select_running_rollback_compose(docker, image):
+    """Select the known non-bridge configuration matching the running writer."""
+    global ROLLBACK_COMPOSE
+    if ROLLBACK_COMPOSE != SOURCE / "compose.rollback.yml":
+        return
+    ids = compose_container_ids(docker, image, APP_SERVICE, COMPOSE)
+    if len(ids) != 1:
+        raise DeploymentError("The production deployment must have exactly one existing application container.")
+    old = docker.inspect(ids[0])
+    ref = (old.get("Config", {}).get("Image") or "").strip()
+    expected = (old.get("Config", {}).get("Labels") or {}).get("com.docker.compose.config-hash")
+    if not ref or not expected:
+        raise DeploymentError("The existing production Compose fingerprint is missing.")
+    current = SOURCE / "compose.rollback.current.yml"
+    if compose_service_hash(docker, ref, current, APP_SERVICE) == expected:
+        ROLLBACK_COMPOSE = current
 
 
 def main(argv=None):
@@ -1863,6 +1905,7 @@ def main(argv=None):
         if args.recover:
             recover(docker)
         else:
+            select_running_rollback_compose(docker, args.image)
             transaction = uuid.uuid4().hex
             execute_transaction(docker, args.image, transaction, local=args.local_image, bridge=args.bridge)
     finally:
