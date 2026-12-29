@@ -53,6 +53,7 @@ services:
       SQLITE_PATH: /data/rawroute.sqlite
       RAWROUTE_DATA_DIR: /data
       RAWROUTE_PUBLIC_URL: ${RAWROUTE_PUBLIC_URL:-https://${RAWROUTE_HOST:?Set RAWROUTE_HOST in .env}}
+      RAWROUTE_PUBLIC_ORIGIN: ${RAWROUTE_PUBLIC_ORIGIN:-}
       STORAGE_ENABLED: "true"
       STORAGE_S3_PORT: "9000"
     volumes:

@@ -188,6 +188,8 @@ class FakeDocker:
         self.preview_snapshots = []
         self.migration_required = True
         self.cleanup_required = True
+        self.linked_servers_required = True
+        self.linked_servers_previews = 0
         self.preview_count = 0
         self.fail = None
         self.bad_loopback = False
@@ -395,6 +397,18 @@ class FakeDocker:
         self.events.append("cleanup-preview")
         return {"applied": False, "required": required, "changedDocuments": 1 if required else 0}
 
+    def linked_servers_migration(self, image, volume, backup_root, transaction, helper, *, apply):
+        self.events.append("linked-apply" if apply else "linked-preview")
+        if self.fail == "linked-migration" and apply:
+            self.volume_data["database"] = "partially linked-migrated"
+            raise deploy.DeploymentError("Linked servers migration failed.")
+        if apply:
+            self.volume_data["database"] = "linked servers schema migrated"
+            self.linked_servers_required = False
+            return {"required": False, "applied": True}
+        self.linked_servers_previews += 1
+        return {"required": self.linked_servers_required, "applied": False}
+
     def stop_helpers(self, transaction):
         self.events.append("stop-helpers")
 
@@ -559,6 +573,42 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("PREVIEW ONLY", output.getvalue())
         self.assertEqual(set(self.state.iterdir()), {self.control, self.transactions, self.runtime_env})
 
+    def test_sync_rehearsal_cli_does_not_enter_deployment_transaction(self):
+        output = io.StringIO()
+        reports = [{"required": True, "applied": False}, {"required": False, "applied": True},
+                   {"required": False, "applied": False}]
+        with patch.object(deploy, "rehearse_linked_servers_migration", return_value=reports) as rehearse:
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(deploy.main([IMAGE, "--rehearse-sync", "/private/sanitized-volume.tar"]), 0)
+        rehearse.assert_called_once_with(IMAGE, "/private/sanitized-volume.tar", local=False)
+        self.assertIn("disposable copy", output.getvalue())
+        self.assertEqual(set(self.state.iterdir()), {self.control, self.transactions, self.runtime_env})
+
+    def test_sync_rehearsal_uses_private_snapshot_and_cleans_helper(self):
+        path = self.backups / "sanitized-volume.tar"
+        fake_snapshot(path)
+        runner = unittest.mock.Mock()
+        runner.image_id.return_value = TARGET_ID
+        runner.inspect.return_value = {"Config": {"Labels": {"org.opencontainers.image.revision": "b" * 40}, "Env": []}}
+        reports = [{"required": True, "applied": False}, {"required": False, "applied": True},
+                   {"required": False, "applied": False}]
+        runner.linked_servers_rehearsal.return_value = reports
+        with patch.object(deploy, "Docker", return_value=runner):
+            self.assertEqual(deploy.rehearse_linked_servers_migration(IMAGE, path, local=True), reports)
+        runner.helper_preflight.assert_called_once()
+        runner.linked_servers_rehearsal.assert_called_once()
+        runner.stop_helpers.assert_called_once_with(unittest.mock.ANY)
+        runner.run.assert_not_called()
+
+    def test_public_origin_is_explicit_and_previous_compose_files_remain_rollbackable(self):
+        source = deploy.SOURCE
+        self.assertIn("RAWROUTE_PUBLIC_ORIGIN: ${RAWROUTE_PUBLIC_ORIGIN:-}",
+                      (source / "compose.yml").read_text())
+        self.assertIn("RAWROUTE_PUBLIC_ORIGIN: ${RAWROUTE_PUBLIC_ORIGIN:-}",
+                      (source / "compose.rollback.origin.yml").read_text())
+        self.assertNotIn("RAWROUTE_PUBLIC_ORIGIN", (source / "compose.rollback.current.yml").read_text())
+        self.assertNotIn("RAWROUTE_PUBLIC_ORIGIN", (source / "compose.rollback.yml").read_text())
+
     def test_candidate_runtime_env_drops_retired_settings_without_output(self):
         transaction_dir = self.transactions / TRANSACTION
         transaction_dir.mkdir(mode=0o700)
@@ -572,16 +622,23 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE((transaction_dir / "runtime.env").stat().st_mode), 0o600)
         self.assertIn(f".state/transactions/{TRANSACTION}/runtime.env", candidate.read_text())
         self.assertIn(f".state/transactions/{TRANSACTION}/runtime.env", stage.read_text())
+        self.assertNotIn("RAWROUTE_SYNC_STAGED", candidate.read_text())
+        self.assertIn('RAWROUTE_SYNC_STAGED: "1"', stage.read_text())
+        self.assertIn('RAWROUTE_SYNC_STAGED: "1"', rollback_stage.read_text())
         self.assertNotIn('"127.0.0.1:9000:9000"', stage.read_text())
         self.assertNotIn('"127.0.0.1:9000:9000"', rollback_stage.read_text())
 
     def test_verified_snapshot_includes_database_auth_and_config(self):
         path = self.backups / "fixture.tar"
-        fake_snapshot(path)
+        synthetic_snapshot(path, base_snapshot_entries() + [
+            ("rawroute.sqlite.sync-key", "file", b"synthetic-sealed-key", 0o600),
+        ])
         result = deploy.verify_snapshot(path)
         self.assertGreater(result["bytes"], 0)
         self.assertGreaterEqual(result["files"], 3)
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        with tarfile.open(path, "r:") as archive:
+            self.assertIn("rawroute.sqlite.sync-key", {member.name for member in archive.getmembers()})
 
     def test_snapshot_rejects_missing_engine_config_and_unsafe_paths(self):
         path = self.backups / "bad.tar"
@@ -760,6 +817,10 @@ class DeploymentTests(unittest.TestCase):
         self.assertLess(events.index("cleanup-preview", events.index("import-apply")), events.index("cleanup-apply"))
         self.assertLess(events.index("cleanup-apply"), events.index("start-candidate-stage"))
         self.assertLess(events.index("cleanup-apply"), events.index("cleanup-preview", events.index("cleanup-apply")))
+        self.assertLess(events.index("cleanup-preview", events.index("cleanup-apply")), events.index("linked-preview"))
+        self.assertLess(events.index("linked-preview"), events.index("linked-apply"))
+        self.assertLess(events.index("linked-apply"), events.index("linked-preview", events.index("linked-apply")))
+        self.assertLess(events.index("linked-preview", events.index("linked-apply")), events.index("start-candidate-stage"))
         self.assertLess(events.index("start-candidate-stage"), events.index("start-candidate-final"))
         self.assertLess(events.index("commit-before-storage"), events.index("start-candidate-final"))
         self.assertEqual(events.count("import-preview"), 2)
@@ -773,6 +834,7 @@ class DeploymentTests(unittest.TestCase):
         active = json.loads(deploy.ACTIVE.read_text())
         self.assertEqual(active["imageId"], TARGET_ID)
         self.assertEqual(active["migration"], "codex-credentials")
+        self.assertEqual(active["linkedServersMigration"], {"required": True, "applied": True})
         self.assertTrue(list(self.backups.glob("*/volume.tar")))
 
     def test_local_image_deploys_without_registry_pull(self):
@@ -818,6 +880,13 @@ class DeploymentTests(unittest.TestCase):
     def test_model_pricing_cleanup_migration_failure_restores_volume_and_old_service(self):
         self.docker.fail = "cleanup-migration"
         with self.assertRaisesRegex(deploy.DeploymentError, "Model pricing cleanup migration failed"):
+            self.run_transaction()
+        self.assertIn("restore", self.docker.events)
+        self.assert_old_healthy_and_restored()
+
+    def test_linked_servers_migration_failure_restores_full_backup_and_old_service(self):
+        self.docker.fail = "linked-migration"
+        with self.assertRaisesRegex(deploy.DeploymentError, "Linked servers migration failed"):
             self.run_transaction()
         self.assertIn("restore", self.docker.events)
         self.assert_old_healthy_and_restored()
@@ -949,6 +1018,18 @@ class DeploymentTests(unittest.TestCase):
         deploy.recover(self.docker)
         self.assert_old_healthy_and_restored()
         self.assertNotIn("restore", self.docker.events)
+
+    def test_fresh_process_recovery_selects_recorded_origin_compose(self):
+        origin = deploy.SOURCE / "compose.rollback.origin.yml"
+        default = deploy.SOURCE / "compose.rollback.yml"
+        with patch.object(deploy, "ROLLBACK_COMPOSE", origin):
+            self.write_recovery_journal("snapshot-complete", "origin-compose")
+        deploy.ROLLBACK_COMPOSE = default
+        deploy.select_rollback_compose()
+        record = deploy.read_pending()
+        self.assertEqual(deploy.ROLLBACK_COMPOSE, origin)
+        self.assertEqual(record["previous_compose"], str(origin))
+        self.assertEqual(record["previous_compose_sha256"], deploy.private_file_digest(origin))
 
     def test_volume_restore_failure_keeps_gate_and_recovery_journal(self):
         self.docker.fail = "apply"
@@ -1450,6 +1531,51 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(apply_args[apply_args.index("--writers-stopped")], "--writers-stopped")
         self.assertEqual(apply_args[apply_args.index("--backup") + 1], "/backup/model-pricing-groups-removal.sqlite")
 
+    def test_linked_servers_migration_commands_are_networkless_and_writers_stopped(self):
+        runner = deploy.Docker()
+        preview_report = {"required": True, "applied": False}
+        with patch.object(runner, "run", return_value=json.dumps(preview_report)) as preview_run:
+            self.assertEqual(runner.linked_servers_migration(
+                TARGET_REF, deploy.VOLUME, self.backups, TRANSACTION, "preview-helper", apply=False,
+            ), preview_report)
+        preview_args = preview_run.call_args.args[0]
+        self.assertEqual(preview_args[preview_args.index("--network") + 1], "none")
+        preview_mounts = [preview_args[index + 1] for index, value in enumerate(preview_args) if value == "--mount"]
+        self.assertIn(f"src={deploy.VOLUME},dst=/data,volume-nocopy", preview_mounts[0])
+        self.assertNotIn("readonly", preview_mounts[0])
+        self.assertIn("migrations/linked-servers.js", preview_args)
+        self.assertNotIn("--apply", preview_args)
+
+        apply_report = {"required": False, "applied": True}
+        with patch.object(runner, "run", return_value=json.dumps(apply_report)) as apply_run:
+            self.assertEqual(runner.linked_servers_migration(
+                TARGET_REF, deploy.VOLUME, self.backups, TRANSACTION, "apply-helper", apply=True,
+            ), apply_report)
+        apply_args = apply_run.call_args.args[0]
+        self.assertIn("--apply", apply_args)
+        self.assertIn("--writers-stopped", apply_args)
+        self.assertEqual(apply_args[apply_args.index("--backup") + 1], "/backup/linked-servers.sqlite")
+
+    def test_linked_servers_rehearsal_uses_only_anonymous_volume_and_readonly_snapshot(self):
+        runner = deploy.Docker()
+        reports = [
+            {"required": True, "applied": False},
+            {"required": False, "applied": True},
+            {"required": False, "applied": False},
+        ]
+        with patch.object(runner, "run", return_value="\n".join(json.dumps(item) for item in reports)) as run:
+            self.assertEqual(runner.linked_servers_rehearsal(
+                TARGET_REF, self.backups / "sanitized.tar", self.backups, TRANSACTION, "rehearsal-helper",
+            ), reports)
+        command = run.call_args.args[0]
+        self.assertEqual(command[command.index("--network") + 1], "none")
+        mounts = [command[index + 1] for index, value in enumerate(command) if value == "--mount"]
+        self.assertEqual(mounts[0], "type=volume,dst=/data,volume-nocopy")
+        self.assertNotIn(deploy.VOLUME, mounts[0])
+        self.assertIn("dst=/snapshot.tar,readonly", mounts[1])
+        self.assertIn("dst=/backup", mounts[2])
+        self.assertIn("migrations/linked-servers.js", command[command.index("-ec") + 1])
+
     def test_restore_command_syncs_volume_after_extract_and_compare(self):
         runner = deploy.Docker()
         calls = []
@@ -1541,7 +1667,7 @@ class OfflineIntegrationTests(unittest.TestCase):
             self.skipTest("Docker Compose CLI unavailable")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for name in ("compose.yml", "compose.rollback.yml", "compose.rollback.current.yml"):
+            for name in ("compose.yml", "compose.rollback.yml", "compose.rollback.current.yml", "compose.rollback.origin.yml"):
                 text = (deploy.SOURCE / name).read_text()
                 if name == "compose.rollback.yml":
                     text = re.sub(r'path: \./\.state/transactions/[0-9a-f]+/runtime.env', 'path: ./.state/runtime.env', text)
@@ -1558,11 +1684,14 @@ class OfflineIntegrationTests(unittest.TestCase):
                     self.skipTest("Docker Compose CLI unavailable")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 return result.stdout.strip().split()[-1]
-            current = fingerprint("compose.yml")
+            current = fingerprint("compose.rollback.origin.yml")
             legacy = fingerprint("compose.rollback.yml")
-            self.assertEqual(current, fingerprint("compose.rollback.current.yml"))
+            self.assertEqual(current, fingerprint("compose.yml"))
             self.assertNotEqual(current, legacy)
-            for running, expected in ((legacy, "compose.rollback.yml"), (current, "compose.rollback.current.yml")):
+            previous_current = fingerprint("compose.rollback.current.yml")
+            for running, expected in ((legacy, "compose.rollback.yml"),
+                                      (previous_current, "compose.rollback.current.yml"),
+                                      (current, "compose.rollback.origin.yml")):
                 with patch.object(deploy, "ROLLBACK_COMPOSE", deploy.SOURCE / "compose.rollback.yml"), patch.object(deploy, "Docker") as adapter:
                     docker = adapter.return_value
                     docker.inspect.return_value = {"Config": {"Image": IMAGE, "Labels": {"com.docker.compose.config-hash": running}}}

@@ -64,6 +64,8 @@ DIAGNOSTIC_OPERATIONS = frozenset({
     "verify stopped-volume snapshot", "preview Codex migration", "apply Codex migration",
     "snapshot post-migration volume", "validate post-migration state",
     "preview model pricing cleanup", "apply model pricing cleanup", "validate model pricing cleanup",
+    "preview linked servers migration", "apply linked servers migration", "validate linked servers migration",
+    "rehearse linked servers migration",
     "boot candidate without Storage", "commit and reopen ingress",
     "rollback to prior deployment", "recover committed candidate",
     "recover prior committed deployment", "resume interrupted deployment",
@@ -414,6 +416,53 @@ class Docker:
         except (ValueError, json.JSONDecodeError):
             raise DeploymentError("The model pricing cleanup migration returned an invalid result.") from None
 
+    def linked_servers_migration(self, image, volume, backup_root, transaction, helper, *, apply):
+        command = ["docker", "run", "--rm", "--name", helper, "--label", f"{HELPER_LABEL}={transaction}",
+                   "--network", "none", "--user", "0:0", "--mount", f"type=volume,src={volume},dst=/data,volume-nocopy",
+                   "--mount", f"type=bind,src={backup_root},dst=/backup", "--entrypoint", "bun", image,
+                   "run", "--no-env-file", "migrations/linked-servers.js", "--sqlite", "/data/rawroute.sqlite"]
+        if apply:
+            command.extend(["--apply", "--writers-stopped", "--backup", "/backup/linked-servers.sqlite"])
+        try:
+            result = json.loads(self.run(command, capture=True, timeout=IMPORT_TIMEOUT))
+            if (not isinstance(result, dict) or not isinstance(result.get("required"), bool)
+                    or ("applied" in result and not isinstance(result["applied"], bool))):
+                raise ValueError
+            return result
+        except (ValueError, json.JSONDecodeError):
+            raise DeploymentError("The linked servers migration returned an invalid result.") from None
+
+    def linked_servers_rehearsal(self, image, snapshot, backup_root, transaction, helper):
+        command = [
+            "docker", "run", "--rm", "--name", helper, "--label", f"{HELPER_LABEL}={transaction}",
+            "--network", "none", "--user", "0:0",
+            "--mount", "type=volume,dst=/data,volume-nocopy",
+            "--mount", f"type=bind,src={Path(snapshot)},dst=/snapshot.tar,readonly",
+            "--mount", f"type=bind,src={backup_root},dst=/backup",
+            "--entrypoint", "/bin/sh", image, "-ec",
+            "tar --numeric-owner --same-owner --xattrs --xattrs-include='*' --acls -xpf /snapshot.tar -C /data; "
+            "tar --numeric-owner --same-owner --xattrs --xattrs-include='*' --acls -dpf /snapshot.tar -C /data; "
+            "sync -f /data; "
+            "preview=$(bun run --no-env-file migrations/linked-servers.js --sqlite /data/rawroute.sqlite); "
+            "apply=$(bun run --no-env-file migrations/linked-servers.js --sqlite /data/rawroute.sqlite "
+            "--apply --writers-stopped --backup /backup/linked-servers.sqlite); "
+            "after=$(bun run --no-env-file migrations/linked-servers.js --sqlite /data/rawroute.sqlite); "
+            "printf '%s\\n%s\\n%s\\n' \"$preview\" \"$apply\" \"$after\"",
+        ]
+        output = self.run(command, capture=True, timeout=IMPORT_TIMEOUT)
+        try:
+            reports = [json.loads(line) for line in output.splitlines() if line.strip()]
+        except (ValueError, json.JSONDecodeError):
+            raise DeploymentError("The linked servers migration rehearsal returned an invalid result.") from None
+        if (len(reports) != 3 or any(not isinstance(report, dict) for report in reports)
+                or any(not isinstance(report.get("required"), bool) for report in reports)
+                or reports[1].get("applied") is not True or reports[1].get("required") is not False
+                or reports[2].get("required") is not False):
+            raise DeploymentError("The linked servers migration rehearsal did not validate the migration result.")
+        if reports[0]["required"] is not True:
+            raise DeploymentError("Use a sanitized snapshot from before the linked servers migration.")
+        return reports
+
     def helper_preflight(self, image, backup_root):
         command = [
             "docker", "run", "--rm", "--network", "none", "--user", "0:0",
@@ -422,6 +471,7 @@ class Docker:
             "test -f /app/dist/migrations/codex-credentials.js; "
             "test -f /app/dist/migrations/usage-protocol-converted.js; "
             "test -f /app/dist/migrations/model-pricing-groups-removal.js; "
+            "test -f /app/dist/migrations/linked-servers.js; "
             "command -v tar >/dev/null; "
             "tar --help | grep -q -- --xattrs; "
             "tar --help | grep -q -- --acls; "
@@ -800,9 +850,17 @@ def make_candidate_compose(transaction_dir, transaction, *, bridge=False):
     if rollback_source.count(port_mapping) != 1:
         raise DeploymentError("The previous Compose file does not have the expected loopback Storage port.")
     rollback_stage = transaction_dir / "compose.rollback.stage.yml"
+    staged_sync_setting = '      RAWROUTE_SYNC_STAGED: "1"\n'
+    staged_boundary = "      STORAGE_ENABLED:"
+    if stage_source.count(staged_boundary) != 1:
+        raise DeploymentError("The staged candidate Compose file has no unique Storage boundary.")
+    stage_source = stage_source.replace(staged_boundary, staged_sync_setting + staged_boundary, 1)
+    if rollback_source.count(staged_boundary) != 1:
+        raise DeploymentError("The staged previous Compose file has no unique Storage boundary.")
+    rollback_stage_source = rollback_source.replace(staged_boundary, staged_sync_setting + staged_boundary, 1)
     write_compose(final, final_source)
     write_compose(stage, stage_source)
-    write_compose(rollback_stage, rollback_source.replace(port_mapping, "", 1))
+    write_compose(rollback_stage, rollback_stage_source.replace(port_mapping, "", 1))
     sanitized_runtime_file(RUNTIME_ENV, transaction_dir / "runtime.env")
     sync_directory(transaction_dir)
     return stage, final, rollback_stage
@@ -1259,6 +1317,7 @@ class Transaction:
         self.complete(
             self.record["target_ref"], self.record["target_image_id"],
             source=self.record["source_image"], migration="codex-credentials",
+            linkedServersMigration=self.record.get("linked_servers_migration"),
         )
 
     def recover_committed(self):
@@ -1302,6 +1361,7 @@ class Transaction:
             self.complete(
                 self.record["target_ref"], self.record["target_image_id"],
                 source=self.record["source_image"], migration="codex-credentials",
+                linkedServersMigration=self.record.get("linked_servers_migration"),
             )
         except Exception:
             try:
@@ -1686,6 +1746,31 @@ def execute_transaction(docker, image, transaction, *, local=False, bridge=False
                     or cleanup_after["required"] or cleanup_after["changedDocuments"] != 0):
                 raise DeploymentError("The model pricing cleanup migration did not match its stopped-writer preview.")
             last_completed_operation = operation
+        operation = "preview linked servers migration"
+        linked_before = docker.linked_servers_migration(
+            record["target_image_id"], VOLUME, migration_backup_dir, transaction,
+            helper_name(transaction, "linked-preview"), apply=False,
+        )
+        tx.save(linked_servers_migration={"required": linked_before["required"], "applied": False})
+        last_completed_operation = operation
+        if linked_before["required"]:
+            tx.save(phase="migration-intent", data_may_change=True)
+            operation = "apply linked servers migration"
+            linked_applied = docker.linked_servers_migration(
+                record["target_image_id"], VOLUME, migration_backup_dir, transaction,
+                helper_name(transaction, "linked-apply"), apply=True,
+            )
+            last_completed_operation = operation
+            operation = "validate linked servers migration"
+            linked_after = docker.linked_servers_migration(
+                record["target_image_id"], VOLUME, migration_backup_dir, transaction,
+                helper_name(transaction, "linked-validate"), apply=False,
+            )
+            if (linked_applied.get("applied") is not True or linked_applied["required"]
+                    or linked_after["required"]):
+                raise DeploymentError("The linked servers migration did not match its stopped-writer preview.")
+            tx.save(linked_servers_migration={"required": True, "applied": True})
+            last_completed_operation = operation
         operation = "boot candidate without Storage"
         tx.save(phase="migration-complete")
 
@@ -1830,8 +1915,15 @@ def select_rollback_compose():
     if check_private_file(PENDING):
         pending = read_pending()
         previous = pending.get("previous_bridge_compose")
-        if not previous and pending.get("previous_compose") == str(SOURCE / "compose.rollback.current.yml"):
-            ROLLBACK_COMPOSE = SOURCE / "compose.rollback.current.yml"
+        if not previous:
+            configured_previous = pending.get("previous_compose")
+            known_compose = {
+                str(SOURCE / "compose.rollback.yml"): SOURCE / "compose.rollback.yml",
+                str(SOURCE / "compose.rollback.current.yml"): SOURCE / "compose.rollback.current.yml",
+                str(SOURCE / "compose.rollback.origin.yml"): SOURCE / "compose.rollback.origin.yml",
+            }
+            if configured_previous in known_compose:
+                ROLLBACK_COMPOSE = known_compose[configured_previous]
     elif check_private_file(ACTIVE):
         previous = json.loads(ACTIVE.read_text()).get("bridge_compose")
     if previous:
@@ -1857,9 +1949,48 @@ def select_running_rollback_compose(docker, image):
     expected = (old.get("Config", {}).get("Labels") or {}).get("com.docker.compose.config-hash")
     if not ref or not expected:
         raise DeploymentError("The existing production Compose fingerprint is missing.")
-    current = SOURCE / "compose.rollback.current.yml"
-    if compose_service_hash(docker, ref, current, APP_SERVICE) == expected:
-        ROLLBACK_COMPOSE = current
+    for current in (SOURCE / "compose.rollback.origin.yml", SOURCE / "compose.rollback.current.yml"):
+        if current.is_file() and compose_service_hash(docker, ref, current, APP_SERVICE) == expected:
+            ROLLBACK_COMPOSE = current
+            return
+
+
+def rehearse_linked_servers_migration(image, snapshot, *, local=False):
+    """Validate the linked-server migration on a private disposable copy only."""
+    if not immutable(image):
+        raise DeploymentError("Use an immutable :sha-<commit> tag or @sha256:<digest> image.")
+    snapshot = Path(snapshot).expanduser()
+    check_private_file(snapshot, required=True)
+    verify_snapshot(snapshot)
+    docker = Docker()
+    if local:
+        try:
+            docker.image_id(image)
+        except DeploymentError:
+            raise DeploymentError("The local image is missing; build it before rehearsal.") from None
+    else:
+        docker.run(["docker", "pull", image], timeout=3600)
+    image_id = docker.image_id(image)
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        raise DeploymentError("Docker returned an invalid immutable image ID.")
+    image_config = docker.inspect(image, image=True).get("Config") or {}
+    tag_revision = re.search(r":sha-([0-9a-f]{40})$", image)
+    labels = image_config.get("Labels") or {}
+    if tag_revision and labels.get("org.opencontainers.image.revision") != tag_revision.group(1):
+        raise DeploymentError("The published image revision does not match its full commit tag.")
+    if any(retired_engine_setting(item.partition("=")[0]) for item in image_config.get("Env") or []):
+        raise DeploymentError("The published candidate image contains retired engine settings.")
+    transaction = uuid.uuid4().hex
+    try:
+        with tempfile.TemporaryDirectory(prefix="rawroute-linked-rehearsal-") as scratch:
+            safe_directory(scratch, 0o700)
+            docker.helper_preflight(image, scratch)
+            reports = docker.linked_servers_rehearsal(
+                image, snapshot.resolve(), scratch, transaction, helper_name(transaction, "rehearsal"),
+            )
+    finally:
+        docker.stop_helpers(transaction)
+    return reports
 
 
 def main(argv=None):
@@ -1867,9 +1998,20 @@ def main(argv=None):
     parser.add_argument("image", nargs="?", help="Published image with a :sha-<commit> tag or @sha256:<digest>")
     parser.add_argument("--apply", action="store_true", help="Run the stopped-writer deployment and migration transaction")
     parser.add_argument("--recover", action="store_true", help="Recover the pending deployment; requires --apply")
+    parser.add_argument("--rehearse-sync", metavar="SANITIZED_SNAPSHOT",
+                        help="Rehearse linked-server migration on a sanitized full-volume archive in a disposable volume")
     parser.add_argument("--local-image", action="store_true", help="Deploy a locally built immutable image without a registry pull")
     parser.add_argument("--bridge", action="store_true", help="Build and start the private catalog and account sidecar")
     args = parser.parse_args(argv)
+    if args.rehearse_sync:
+        if args.apply or args.recover or args.bridge:
+            parser.error("--rehearse-sync cannot be combined with --apply, --recover, or --bridge")
+        if not args.image or not immutable(args.image):
+            parser.error("Provide an immutable candidate image for rehearsal")
+        rehearse_linked_servers_migration(args.image, args.rehearse_sync, local=args.local_image)
+        print("Rehearsal complete: linked-server migration applied and validated on a disposable copy.")
+        print("The sanitized source archive was mounted read-only; no production volume or service was used.")
+        return 0
     if args.bridge and args.recover:
         parser.error("Recovery uses the recorded bridge configuration")
     if args.recover and args.image:

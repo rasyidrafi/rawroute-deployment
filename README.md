@@ -128,6 +128,36 @@ summary expires within one hour. Reconnect the browser or sign in again and
 run the service. Check per-provider status through the user service journal.
 No dashboard is published by the collector.
 
+## Linked-server usage sync
+
+Set `RAWROUTE_PUBLIC_ORIGIN` in A's `.env` to its canonical HTTPS origin, such as
+`https://gateway.example.com`, with no path or trailing slash. This is the trusted
+origin used in pairing links; the app does not derive it from request headers.
+B does not need a public origin. Keep both servers on the same immutable RawRoute
+release and verify their local health, Storage, request path and budget before
+pairing from B's Linked Servers settings.
+
+Before rollout, rehearse `migrations/linked-servers.js` with a sanitized,
+stopped-writer volume archive (mode 0600) on an isolated Docker volume:
+
+```sh
+python3 deploy.py docker.io/rasyidrafi/rawroute:sha-<full-commit> \
+  --rehearse-sync /private/path/sanitized-volume.tar
+```
+
+The rehearsal does not use the production volume or start the app service. Normal
+deployment previews and applies the migration with the writer stopped, verifies
+the post-migration database, and retains the full-volume recovery backup. Follow
+the same-version rollout and first-sync reconciliation steps in `plan.md` before
+enabling a link. Unlink stops future exchange and keeps already applied peer usage.
+
+The full-volume backup includes the database-adjacent `rawroute.sqlite.sync-key`
+identity file. Restore it together with `rawroute.sqlite`; never restore or replace
+either one independently. Keep the original volume and backup until recovery and
+service health are verified. If the deployment journal is pending, use the
+matching recovery command below and do not start an old image against migrated
+data.
+
 ## Setup (when ready)
 
 Point a public DNS hostname at the server and allow inbound TCP 80/443. Copy
